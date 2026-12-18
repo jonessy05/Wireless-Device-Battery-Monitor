@@ -6,6 +6,7 @@
 #include <string>
 
 #include "audio_mute.h"
+#include "fluent.h"
 #include "i18n.h"
 
 namespace shortcuts_dialog {
@@ -29,7 +30,7 @@ struct State {
     std::vector<std::wstring> deviceChoiceNames;
     std::vector<hotkeys::DeviceRef> cycleChoices;  // switch actions: checklist row -> device
     HWND bindings = nullptr, action = nullptr, device = nullptr, cycle = nullptr, cycleHint = nullptr, keys = nullptr, status = nullptr;
-    HWND search = nullptr, catalog = nullptr, count = nullptr;
+    HWND search = nullptr, catalog = nullptr, count = nullptr, divider = nullptr;
     HFONT font = nullptr, bold = nullptr;
     Level level = Level::Neutral;
     bool filling = false;
@@ -325,13 +326,64 @@ void AddColumn(HWND list, int index, const wchar_t* title, int width) {
     SendMessageW(list, LVM_INSERTCOLUMNW, index, (LPARAM)&col);
 }
 
+// The hot key box paints itself white whatever the theme; in the dark theme it is painted here instead, as a
+// field like the edit boxes, with the keys in the order the shortcut lists use and an accent line while focused.
+LRESULT CALLBACK HotkeySubclass(HWND h, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR id, DWORD_PTR) {
+    switch (msg) {
+        case WM_PAINT:
+        case WM_PRINTCLIENT: {
+            if (fluent::g_light) break;
+            PAINTSTRUCT ps{};
+            HDC dc = msg == WM_PAINT ? BeginPaint(h, &ps) : (HDC)wp;
+            RECT rc{};
+            GetClientRect(h, &rc);
+            FillRect(dc, &rc, fluent::controls::CardBrush());
+            const bool focused = GetFocus() == h;
+            if (focused) {
+                RECT line{ rc.left, rc.bottom - MulDiv(2, GetDpiForWindow(h), 96), rc.right, rc.bottom };
+                HBRUSH accent = CreateSolidBrush(fluent::ToColorRef(fluent::g_t.accent));
+                FillRect(dc, &line, accent);
+                DeleteObject(accent);
+            }
+            WORD v = (WORD)SendMessageW(h, HKM_GETHOTKEY, 0, 0);
+            Combo c;
+            c.vk = LOBYTE(v);
+            const BYTE f = HIBYTE(v);
+            c.mods = ((f & HOTKEYF_CONTROL) ? hotkeys::kCtrl : 0) | ((f & HOTKEYF_ALT) ? hotkeys::kAlt : 0) |
+                     ((f & HOTKEYF_SHIFT) ? hotkeys::kShift : 0);
+            const std::wstring text = c.vk || c.mods ? hotkeys::ComboText(c) : std::wstring(T(L"None"));
+            HGDIOBJ old = SelectObject(dc, (HFONT)SendMessageW(h, WM_GETFONT, 0, 0));
+            SetBkMode(dc, TRANSPARENT);
+            SetTextColor(dc, fluent::ToColorRef(c.vk || c.mods ? fluent::g_t.text : fluent::g_t.text3));
+            RECT tr = rc;
+            tr.left += MulDiv(4, GetDpiForWindow(h), 96);
+            DrawTextW(dc, text.c_str(), -1, &tr, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
+            SelectObject(dc, old);
+            if (msg == WM_PAINT) EndPaint(h, &ps);
+            return 0;
+        }
+        case WM_SETFOCUS:
+        case WM_KILLFOCUS: {
+            LRESULT r = DefSubclassProc(h, msg, wp, lp);
+            if (!fluent::g_light && msg == WM_SETFOCUS) HideCaret(h);  // the drawn text differs from the control's own
+            InvalidateRect(h, nullptr, TRUE);
+            return r;
+        }
+        case WM_ERASEBKGND:
+            if (!fluent::g_light) return 1;
+            break;
+        case WM_NCDESTROY:
+            RemoveWindowSubclass(h, HotkeySubclass, id);
+            break;
+    }
+    return DefSubclassProc(h, msg, wp, lp);
+}
+
 void Create(HWND h, State& s) {
     const int dpi = GetDpiForWindow(h);
-    NONCLIENTMETRICSW ncm{ sizeof(ncm) };
-    SystemParametersInfoForDpi(SPI_GETNONCLIENTMETRICS, sizeof(ncm), &ncm, 0, dpi);
-    s.font = CreateFontIndirectW(&ncm.lfMessageFont);
-    ncm.lfMessageFont.lfWeight = FW_SEMIBOLD;
-    s.bold = CreateFontIndirectW(&ncm.lfMessageFont);
+    (void)dpi;
+    s.font = fluent::controls::MessageFont(h);  // Segoe UI Variable at the message font's size
+    s.bold = fluent::controls::MessageFont(h, FW_SEMIBOLD);
     s.devices = audio_mute::ListDevices();
 
     Make(h, L"STATIC", T(L"Your shortcuts (tick to turn on)"), 0, 16, 12, 600, 20, 0, s.bold);
@@ -362,6 +414,7 @@ void Create(HWND h, State& s) {
     ShowWindow(s.cycleHint, SW_HIDE);
     Make(h, L"STATIC", T(L"Keys:"), SS_CENTERIMAGE, 16, 320, 80, 24, 0, s.font);
     s.keys = Make(h, HOTKEY_CLASSW, L"", WS_TABSTOP | WS_BORDER, 100, 320, 220, 24, IDC_KEYS, s.font);
+    SetWindowSubclass(s.keys, HotkeySubclass, 1, 0);
     // Keys without Ctrl or Alt would take over normal typing: such presses get Ctrl+Alt added.
     SendMessageW(s.keys, HKM_SETRULES, HKCOMB_NONE | HKCOMB_S, MAKELPARAM(HOTKEYF_CONTROL | HOTKEYF_ALT, 0));
     s.status = Make(h, L"STATIC", L"", SS_LEFT, 330, 318, 454, 40, IDC_STATUS, s.font);
@@ -369,7 +422,7 @@ void Create(HWND h, State& s) {
     Make(h, L"BUTTON", T(L"Save to the selected one"), WS_TABSTOP, 298, 360, 190, 28, IDC_UPDATE, s.font);
     Make(h, L"BUTTON", T(L"Remove the selected one"), WS_TABSTOP, 496, 360, 190, 28, IDC_REMOVE, s.font);
 
-    Make(h, L"STATIC", L"", SS_ETCHEDHORZ, 16, 404, 768, 2, 0, s.font);
+    s.divider = Make(h, L"STATIC", L"", 0, 16, 404, 768, 1, 0, s.font);  // a 1-pixel line (fluent's divider colour)
     Make(h, L"STATIC", T(L"Is a shortcut already used? Search the shortcuts of Windows and common apps:"), 0, 16, 416, 768, 20, 0, s.bold);
     s.search = Make(h, L"EDIT", L"", WS_TABSTOP | ES_AUTOHSCROLL, 16, 440, 400, 24, IDC_SEARCH, s.font, WS_EX_CLIENTEDGE);
     SendMessageW(s.search, EM_SETCUEBANNER, TRUE, (LPARAM)T(L"Keys or words, e.g. Ctrl+Alt+M, Win+Shift, screenshot"));
@@ -402,19 +455,34 @@ LRESULT CALLBACK Proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
         case WM_CREATE:
             Create(h, *s);
+            fluent::LoadTheme(fluent::AppsUseLightTheme());
+            fluent::controls::ThemeControls(h);
             return 0;
-        case WM_CTLCOLORSTATIC:
-            if ((HWND)lp == s->status) {
-                HDC dc = (HDC)wp;
-                COLORREF c = s->level == Level::Good ? RGB(16, 124, 16)
-                           : s->level == Level::Warn ? RGB(157, 93, 0)
-                           : s->level == Level::Bad  ? RGB(196, 43, 28)
-                                                     : GetSysColor(COLOR_WINDOWTEXT);
-                SetTextColor(dc, c);
-                SetBkColor(dc, GetSysColor(COLOR_BTNFACE));
-                return (LRESULT)GetSysColorBrush(COLOR_BTNFACE);
+        case WM_SETTINGCHANGE:
+            if (lp && !lstrcmpW(reinterpret_cast<LPCWSTR>(lp), L"ImmersiveColorSet")) {
+                fluent::LoadTheme(fluent::AppsUseLightTheme());
+                fluent::controls::ThemeControls(h);
             }
             break;
+        case WM_ERASEBKGND: {
+            RECT rc;
+            GetClientRect(h, &rc);
+            FillRect((HDC)wp, &rc, fluent::controls::Background());
+            return 1;
+        }
+        case WM_CTLCOLORSTATIC:
+        case WM_CTLCOLOREDIT:
+        case WM_CTLCOLORLISTBOX:
+        case WM_CTLCOLORBTN: {
+            LRESULT brush = 0;
+            if (!fluent::controls::CtlColor(msg, wp, lp, brush)) break;
+            if ((HWND)lp == s->divider) return (LRESULT)fluent::controls::DividerBrush();
+            if (msg == WM_CTLCOLORSTATIC && (HWND)lp == s->status && s->level != Level::Neutral) {
+                const auto& t = fluent::g_t;
+                SetTextColor((HDC)wp, fluent::ToColorRef(s->level == Level::Good ? t.success : s->level == Level::Warn ? t.caution : t.critical));
+            }
+            return brush;
+        }
         case WM_NOTIFY: {
             auto* hdr = reinterpret_cast<NMHDR*>(lp);
             if (hdr->idFrom == IDC_LIST && hdr->code == LVN_ITEMCHANGED && !s->filling) {

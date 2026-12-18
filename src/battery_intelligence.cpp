@@ -1,5 +1,6 @@
 #include "battery_intelligence.h"
 #include "i18n.h"
+#include "runtime_estimate.h"
 
 #include <windows.h>
 #include <algorithm>
@@ -592,6 +593,12 @@ void ClearChargingHistory(const std::wstring& deviceKey) {
     ReleaseSRWLockExclusive(&g_lock);
 }
 
+// "~12.5%/day"
+static std::wstring FormatDayRate(double percentPerDay) {
+    const int dayTenths = static_cast<int>(std::round(percentPerDay * 10.0));
+    return TF(L"~{day}%/day", { { L"day", std::to_wstring(dayTenths / 10) + L"." + std::to_wstring(dayTenths % 10) } });
+}
+
 std::vector<DeviceConsumptionEntry> CompareConsumption(
     const std::vector<DeviceStatus>& currentDevices,
     const battery_history::Store& store,
@@ -611,8 +618,19 @@ std::vector<DeviceConsumptionEntry> CompareConsumption(
 
         auto samples = store.For(d.key, now - kCompareWindow, now);
         auto drain = CalculateDrainRate(d.key, d.name, samples, d.percent, d.charging, now);
+        // At the usual daily use (nights and breaks included) once a day of readings since the last charge is there.
+        const auto daily = d.charging ? battery_history::DailyEstimate()
+                                      : battery_history::EstimateDaily(store.For(d.key, now - battery_history::kDailyWindowSeconds, now), now);
 
-        if (drain.hasData) {
+        if (daily.ready) {
+            e.hasData = true;
+            e.daily = true;
+            e.percentPerDay = daily.percentPerDay;
+            e.percentPerHour = daily.percentPerDay / 24.0;
+            e.estimatedRuntimeHours = 100.0 / daily.percentPerDay * 24.0;
+            e.rateText = FormatDayRate(daily.percentPerDay);
+            e.runtimeText = FormatDurationHours(e.estimatedRuntimeHours);
+        } else if (drain.hasData) {
             e.hasData = true;
             e.percentPerHour = drain.percentPerHour;
             e.percentPerDay = drain.percentPerDay;
@@ -627,9 +645,7 @@ std::vector<DeviceConsumptionEntry> CompareConsumption(
                 e.estimatedRuntimeHours = full.averageHours;
                 e.percentPerHour = 100.0 / full.averageHours;
                 e.percentPerDay = e.percentPerHour * 24.0;
-                int dayTenths = static_cast<int>(std::round(e.percentPerDay * 10.0));
-                std::wstring dayStr = std::to_wstring(dayTenths / 10) + L"." + std::to_wstring(dayTenths % 10);
-                e.rateText = TF(L"~{day}%/day", { { L"day", dayStr } });
+                e.rateText = FormatDayRate(e.percentPerDay);
                 e.runtimeText = FormatDurationHours(e.estimatedRuntimeHours);
             } else {
                 e.rateText = T(L"Insufficient data");

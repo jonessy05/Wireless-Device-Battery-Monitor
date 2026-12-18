@@ -53,5 +53,44 @@ int main() {
     forecast.state = RuntimeState::Ready;
     forecast.hoursRemaining = 139;
     assert(CompactRuntimeText(forecast) == L"~6d");
+
+    // Usual daily use: a mouse used 8 hours a day (1 point an hour) and asleep the rest of the day. The current-use
+    // estimate sees only today's 8 hours; the daily one spans the nights too and says how many days are left.
+    {
+        std::vector<Sample> week;
+        for (int day = 2; day >= 0; --day)
+            for (int h = 0; h <= 8; h += 2) week.push_back(sample(day * 24 + 8 - h, 90 - (2 - day) * 8 - h));
+        const auto session = EstimateRuntime(week, now);
+        assert(session.state == RuntimeState::Ready && std::abs(session.hoursRemaining - 66.0) < 0.01);
+        const auto daily = EstimateDaily(week, now);
+        assert(daily.ready && daily.sampleCount == 15);
+        assert(std::abs(daily.observedDays - 56.0 / 24.0) < 1e-9);
+        assert(std::abs(daily.percentPerDay - 24.0 / (56.0 / 24.0)) < 1e-9);
+        assert(std::abs(daily.hoursRemaining - 66.0 / daily.percentPerDay * 24.0) < 1e-9);
+        assert(ForecastHours(session, daily) == daily.hoursRemaining);
+        assert(CompactRuntimeText(ForecastHours(session, daily)) == L"~6d");
+        // A day without readings (a weekend, the PC off) still counts as a day of use.
+        auto gap = week;
+        for (auto& s : gap) if (s.timestamp < now - 20 * 3600) s.timestamp -= 2 * 86400;
+        assert(EstimateDaily(gap, now).ready && EstimateDaily(gap, now).percentPerDay < daily.percentPerDay);
+        // Charged in between (the level rose by more than a point while the app did not watch): only since then.
+        auto charged = week;
+        for (size_t i = 5; i < charged.size(); ++i) charged[i].percent += 10;
+        assert(EstimateDaily(charged, now).sampleCount == 10);
+        // Charging now, no reading for over a day, or no whole day yet: none, and the current-use estimate is used.
+        auto charging = week;
+        charging.back().charging = true;
+        assert(!EstimateDaily(charging, now).ready);
+        assert(!EstimateDaily(week, now + 25 * 3600).ready);
+        const std::vector<Sample> today(week.end() - 5, week.end());
+        assert(!EstimateDaily(today, now).ready);
+        assert(ForecastHours(EstimateRuntime(today, now), EstimateDaily(today, now)) == EstimateRuntime(today, now).hoursRemaining);
+        // Readings older than two weeks are left out.
+        auto old = week;
+        old.insert(old.begin(), sample(20 * 24, 99));
+        assert(EstimateDaily(old, now).sampleCount == 15);
+    }
+    assert(ForecastHours(RuntimeEstimate{}, DailyEstimate{}) < 0);
+    assert(CompactRuntimeText(-1.0).empty());
     puts("Battery runtime estimation tests passed");
 }

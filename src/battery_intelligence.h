@@ -69,6 +69,7 @@ struct DeviceConsumptionEntry {
     double percentPerDay = 0.0;
     double estimatedRuntimeHours = 0.0;
     bool hasData = false;
+    bool daily = false;            // measured at the usual daily use (runtime_estimate.h EstimateDaily), not per hour of use
     std::wstring rateText;
     std::wstring runtimeText;
 };

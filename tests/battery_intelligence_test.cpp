@@ -199,6 +199,14 @@ int main() {
 
         auto compAll = CompareConsumption(all, store, now, DeviceKind::Other);
         assert(compAll.size() == 3);
+        assert(!compMice[0].daily);  // 6 hours of readings: per hour of use
+
+        // Two days of readings since the last charge: compared at the usual daily use, nights included.
+        battery_history::Store days;
+        for (int h = 48; h >= 0; h -= 4) days.Record({ m1.key, now - h * 3600, 90 - (48 - h) / 4, false });  // 12 points in 2 days
+        auto daily = CompareConsumption({ m1 }, days, now, DeviceKind::Mouse);
+        assert(daily.size() == 1 && daily[0].hasData && daily[0].daily);
+        assert(std::abs(daily[0].percentPerDay - 6.0) < 1e-9 && std::abs(daily[0].estimatedRuntimeHours - 400.0) < 1e-6);
     }
 
     std::puts("Battery Intelligence unit tests passed");

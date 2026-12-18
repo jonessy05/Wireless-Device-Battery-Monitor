@@ -1,141 +1,175 @@
+// Device dashboard: overview cards, per-device details, consumption comparison and charging history.
+//
+// Drawn with Direct2D and DirectWrite in device-independent pixels (DIPs, 1/96 inch): the render target
+// carries the window's DPI, so every size below scales with the display, and WM_DPICHANGED only has to
+// tell the target the new DPI. The look follows Windows 11 (neutral layers, the system accent colour,
+// Segoe UI Variable and Segoe Fluent Icons, falling back to Segoe UI and Segoe MDL2 Assets on Windows 10).
+// Layout happens while painting; clickable rectangles are recorded then and used for hover and clicks,
+// so the hit areas always match what is on screen.
 #include "dashboard.h"
 #include "battery_intelligence.h"
 #include "brands.h"
-#include "alert_rules.h"
-#include "device_aliases.h"
+#include "fluent.h"
 #include "i18n.h"
+#include "runtime_estimate.h"
 
 #include <windows.h>
-#include <commctrl.h>
+#include <windowsx.h>
+#include <d2d1.h>
+#include <dwrite.h>
+
 #include <algorithm>
 #include <cmath>
 #include <ctime>
-#include <vector>
 #include <string>
+#include <vector>
 
 namespace dashboard {
 namespace {
 
+using namespace fluent;
+
 const wchar_t kDashboardClass[] = L"BatteryHubDashboardWindow";
 HWND g_dashWnd = nullptr;
 
-int g_selectedTab = 0; // 0: Overview, 1: Details, 2: Comparison, 3: Charging History
+int g_selectedTab = 0;  // 0: Overview, 1: Details, 2: Comparison, 3: Charging History
 int g_selectedDeviceIndex = 0;
 DeviceKind g_filterKind = DeviceKind::Other;
 
 std::vector<DeviceStatus> g_devices;
 battery_history::Store g_store;
 
-// Theme palette (matching battery_history.cpp)
-struct Palette {
-    COLORREF bg, panel, card, border, grid, text, muted, blue, green, red, orange, activeTab, btnBg;
-};
-constexpr Palette kDark = {
-    RGB(14, 18, 28), RGB(22, 30, 46), RGB(28, 38, 58), RGB(48, 64, 88), RGB(40, 52, 72),
-    RGB(235, 242, 252), RGB(160, 178, 200), RGB(80, 160, 255), RGB(50, 210, 150),
-    RGB(255, 110, 125), RGB(255, 170, 50), RGB(36, 52, 78), RGB(30, 42, 64)
-};
-constexpr Palette kLight = {
-    RGB(244, 246, 250), RGB(255, 255, 255), RGB(248, 250, 253), RGB(212, 218, 228), RGB(226, 232, 240),
-    RGB(20, 28, 40), RGB(95, 108, 125), RGB(0, 110, 210), RGB(18, 145, 68),
-    RGB(210, 40, 30), RGB(215, 120, 10), RGB(225, 236, 252), RGB(236, 240, 246)
-};
+constexpr int64_t kWeek = 86400 * 7;
 
-bool g_light = false;
-bool AppsUseLightTheme() {
-    DWORD v = 1, sz = sizeof(v);
-    RegGetValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
-                 L"AppsUseLightTheme", RRF_RT_REG_DWORD, nullptr, &v, &sz);
-    return v != 0;
-}
-const Palette& P() { return g_light ? kLight : kDark; }
+Canvas g_canvas;  // this window's render target
 
-HFONT g_fontRegular = nullptr;
-HFONT g_fontBold = nullptr;
-HFONT g_fontTitle = nullptr;
-HFONT g_fontValue = nullptr;
-HFONT g_fontSmall = nullptr;
+// ---------------- Charts ----------------
 
-int Ui(HWND w, int logical) {
-    UINT dpi = w ? GetDpiForWindow(w) : 96;
-    return MulDiv(logical, dpi ? static_cast<int>(dpi) : 96, 96);
-}
-
-void ApplyTheme(HWND w) {
-    g_light = AppsUseLightTheme();
-    HMODULE lib = LoadLibraryExW(L"dwmapi.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
-    if (!lib) return;
-    using AttributeFn = HRESULT(WINAPI*)(HWND, DWORD, LPCVOID, DWORD);
-    auto fn = reinterpret_cast<AttributeFn>(GetProcAddress(lib, "DwmSetWindowAttribute"));
-    if (fn) {
-        BOOL dark = !g_light;
-        if (FAILED(fn(w, 20, &dark, sizeof(dark)))) fn(w, 19, &dark, sizeof(dark));
+// The line of a battery history between `from` and `to`; a gap of over 3 hours starts a new segment.
+void HistoryLine(const std::vector<battery_history::Sample>& samples, const D2D1_RECT_F& plot, int64_t from, int64_t to,
+                 const D2D1_COLOR_F& c, float width, bool area) {
+    if (samples.size() < 2 || to <= from) return;
+    auto x = [&](int64_t t) { return plot.left + (plot.right - plot.left) * float(t - from) / float(to - from); };
+    auto y = [&](int p) { return plot.bottom - (plot.bottom - plot.top) * std::clamp(p, 0, 100) / 100.f; };
+    std::vector<std::vector<D2D1_POINT_2F>> segments(1);
+    int64_t last = 0;
+    for (const auto& s : samples) {
+        if (s.timestamp < from || s.timestamp > to || s.percent < 0) continue;
+        if (last && s.timestamp - last > 3 * 3600 && !segments.back().empty()) segments.emplace_back();
+        segments.back().push_back(D2D1_POINT_2F{ x(s.timestamp), y(s.percent) });
+        last = s.timestamp;
     }
-    FreeLibrary(lib);
-}
-
-HFONT CreateFontScaled(HWND w, int points, int weight) {
-    HDC dc = GetDC(w);
-    int dpi = dc ? GetDeviceCaps(dc, LOGPIXELSY) : 96;
-    if (dc) ReleaseDC(w, dc);
-    return CreateFontW(-MulDiv(points, dpi, 72), 0, 0, 0, weight, FALSE, FALSE, FALSE,
-                       DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-                       CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
-}
-
-void RoundedRect(HDC dc, const RECT& r, COLORREF fill, COLORREF outline, int radius = 10) {
-    HBRUSH brush = CreateSolidBrush(fill);
-    HPEN pen = CreatePen(PS_SOLID, 1, outline);
-    HGDIOBJ oldBrush = SelectObject(dc, brush);
-    HGDIOBJ oldPen = SelectObject(dc, pen);
-    RoundRect(dc, r.left, r.top, r.right, r.bottom, radius, radius);
-    SelectObject(dc, oldPen);
-    SelectObject(dc, oldBrush);
-    DeleteObject(pen);
-    DeleteObject(brush);
-}
-
-void Text(HDC dc, const std::wstring& str, RECT r, COLORREF color, UINT flags = DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS) {
-    SetTextColor(dc, color);
-    SetBkMode(dc, TRANSPARENT);
-    DrawTextW(dc, str.c_str(), static_cast<int>(str.size()), &r, flags | DT_NOPREFIX);
-}
-
-// Sparkline helper: draws a compact battery history sparkline inside rect
-void DrawSparkline(HDC dc, const RECT& rect, const std::vector<battery_history::Sample>& samples, COLORREF color) {
-    if (samples.size() < 2) return;
-    int w = rect.right - rect.left;
-    int h = rect.bottom - rect.top;
-    if (w <= 10 || h <= 10) return;
-
-    HPEN pen = CreatePen(PS_SOLID, 2, color);
-    HGDIOBJ oldPen = SelectObject(dc, pen);
-
-    size_t count = samples.size();
-    for (size_t i = 1; i < count; ++i) {
-        int x1 = rect.left + static_cast<int>((i - 1) * w / (count - 1));
-        int y1 = rect.bottom - static_cast<int>(samples[i - 1].percent * h / 100);
-        int x2 = rect.left + static_cast<int>(i * w / (count - 1));
-        int y2 = rect.bottom - static_cast<int>(samples[i].percent * h / 100);
-        y1 = std::clamp(y1, static_cast<int>(rect.top), static_cast<int>(rect.bottom));
-        y2 = std::clamp(y2, static_cast<int>(rect.top), static_cast<int>(rect.bottom));
-        MoveToEx(dc, x1, y1, nullptr);
-        LineTo(dc, x2, y2);
-    }
-    SelectObject(dc, oldPen);
-    DeleteObject(pen);
-}
-
-// Draw a battery progress bar
-void DrawProgressBar(HDC dc, const RECT& r, int percent, COLORREF barColor, COLORREF trackColor) {
-    RoundedRect(dc, r, trackColor, trackColor, 6);
-    if (percent > 0) {
-        int totalW = static_cast<int>(r.right - r.left);
-        int fillW = std::clamp(totalW * percent / 100, 4, totalW);
-        RECT fillRect{ r.left, r.top, r.left + fillW, r.bottom };
-        RoundedRect(dc, fillRect, barColor, barColor, 6);
+    for (const auto& pts : segments) {
+        if (pts.size() < 2) {
+            if (pts.size() == 1) Dot(pts[0].x, pts[0].y, width, c);
+            continue;
+        }
+        for (int pass = area ? 0 : 1; pass < 2; pass++) {
+            ID2D1PathGeometry* geo = nullptr;
+            ID2D1GeometrySink* sink = nullptr;
+            if (FAILED(D2D()->CreatePathGeometry(&geo))) return;
+            if (FAILED(geo->Open(&sink))) {
+                geo->Release();
+                return;
+            }
+            if (pass == 0) {  // the area under the line
+                sink->BeginFigure(D2D1_POINT_2F{ pts.front().x, plot.bottom }, D2D1_FIGURE_BEGIN_FILLED);
+                sink->AddLines(pts.data(), (UINT32)pts.size());
+                sink->AddLine(D2D1_POINT_2F{ pts.back().x, plot.bottom });
+                sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+            } else {
+                sink->BeginFigure(pts.front(), D2D1_FIGURE_BEGIN_HOLLOW);
+                sink->AddLines(pts.data() + 1, (UINT32)pts.size() - 1);
+                sink->EndFigure(D2D1_FIGURE_END_OPEN);
+            }
+            sink->Close();
+            sink->Release();
+            if (pass == 0) {
+                SetColor(Alpha(c, g_light ? 0.10f : 0.14f));
+                Rt()->FillGeometry(geo, Brush(), nullptr);
+            } else {
+                SetColor(c);
+                Rt()->DrawGeometry(geo, Brush(), width, RoundStroke());
+            }
+            geo->Release();
+        }
     }
 }
+
+// ---------------- Hit areas and scrolling ----------------
+
+enum class HitKind { None, Tab, Card, ListItem };
+struct Hit {
+    D2D1_RECT_F rect;
+    D2D1_RECT_F clip;
+    HitKind kind;
+    int index;
+};
+std::vector<Hit> g_hits;
+HitKind g_hoverKind = HitKind::None;
+int g_hoverIndex = -1;
+bool g_trackingMouse = false;
+
+void AddHit(const D2D1_RECT_F& r, const D2D1_RECT_F& clip, HitKind kind, int index) { g_hits.push_back({ r, clip, kind, index }); }
+
+const Hit* HitAt(float x, float y) {
+    for (auto it = g_hits.rbegin(); it != g_hits.rend(); ++it)
+        if (Inside(it->rect, x, y) && Inside(it->clip, x, y)) return &*it;
+    return nullptr;
+}
+
+bool Hovered(HitKind kind, int index) { return g_hoverKind == kind && g_hoverIndex == index; }
+
+enum Region { kRegOverview, kRegList, kRegDetails, kRegCompare, kRegHistory, kRegCount };
+float g_scroll[kRegCount]{};
+float g_scrollMax[kRegCount]{};
+D2D1_RECT_F g_regionRect[kRegCount]{};
+bool g_regionShown[kRegCount]{};
+bool g_repaint = false;
+
+// Starts a scrolled, clipped part of the page; returns where its content starts (already scrolled).
+float BeginRegion(Region r, const D2D1_RECT_F& rect) {
+    g_regionRect[r] = rect;
+    g_regionShown[r] = true;
+    g_scroll[r] = std::max(0.f, g_scroll[r]);
+    Rt()->PushAxisAlignedClip(&rect, D2D1_ANTIALIAS_MODE_ALIASED);
+    return rect.top - g_scroll[r];
+}
+
+// Ends it at `contentBottom` (scrolled coordinates), keeps the scroll position in range and draws a thin scroll bar.
+void EndRegion(Region r, float contentBottom) {
+    Rt()->PopAxisAlignedClip();
+    const D2D1_RECT_F& rect = g_regionRect[r];
+    const float view = rect.bottom - rect.top;
+    const float content = contentBottom + g_scroll[r] - rect.top;
+    g_scrollMax[r] = std::max(0.f, content - view);
+    if (g_scroll[r] > g_scrollMax[r]) {
+        g_scroll[r] = g_scrollMax[r];
+        g_repaint = true;
+    }
+    if (g_scrollMax[r] <= 0.f) return;
+    const float thumb = std::max(32.f, view * view / content);
+    const float top = rect.top + (view - thumb) * g_scroll[r] / g_scrollMax[r];
+    Fill(R(rect.right - 7.f, top + 3.f, rect.right - 4.f, top + thumb - 3.f), Alpha(g_t.text3, 0.6f), 1.5f);
+}
+
+void ScrollBy(Region r, float dy) {
+    const float next = std::clamp(g_scroll[r] + dy, 0.f, g_scrollMax[r]);
+    if (next == g_scroll[r]) return;
+    g_scroll[r] = next;
+    if (g_dashWnd) InvalidateRect(g_dashWnd, nullptr, FALSE);
+}
+
+Region MainRegion() {
+    switch (g_selectedTab) {
+        case 1: return kRegDetails;
+        case 2: return kRegCompare;
+        case 3: return kRegHistory;
+        default: return kRegOverview;
+    }
+}
+
+// ---------------- Device presentation ----------------
 
 std::wstring KindToString(DeviceKind k) {
     switch (k) {
@@ -145,623 +179,749 @@ std::wstring KindToString(DeviceKind k) {
         case DeviceKind::Gamepad: return T(L"Gamepad");
         case DeviceKind::Phone: return T(L"Phone");
         case DeviceKind::Microphone: return T(L"Microphone");
+        case DeviceKind::Speaker: return T(L"Speaker");
         default: return T(L"Device");
     }
 }
 
-std::wstring KindIcon(DeviceKind k) {
+// Segoe Fluent Icons / Segoe MDL2 Assets glyphs.
+const wchar_t* KindGlyph(DeviceKind k) {
     switch (k) {
-        case DeviceKind::Mouse: return L"\U0001F5B1";      // Mouse
-        case DeviceKind::Headset: return L"\U0001F3A7";    // Headset
-        case DeviceKind::Keyboard: return L"\u2328";       // Keyboard
-        case DeviceKind::Gamepad: return L"\U0001F3AE";    // Gamepad
-        case DeviceKind::Phone: return L"\U0001F4F1";      // Phone
-        case DeviceKind::Microphone: return L"\U0001F3A4"; // Mic
-        default: return L"\U0001F50B";                    // Battery
+        case DeviceKind::Mouse: return L"";
+        case DeviceKind::Headset: return L"";
+        case DeviceKind::Keyboard: return L"";
+        case DeviceKind::Gamepad: return L"";
+        case DeviceKind::Phone: return L"";
+        case DeviceKind::Microphone: return L"";
+        case DeviceKind::Speaker: return L"";
+        default: return L"";
     }
 }
+const wchar_t kGlyphBolt[] = L"";
+const wchar_t kGlyphInfo[] = L"";
+const wchar_t kGlyphHistory[] = L"";
 
-// ---------------- Paint View Tabs ----------------
+bool IsLow(const DeviceStatus& d) { return d.connected && !d.charging && d.percent >= 0 && d.percent <= 20; }
 
-void PaintOverview(HWND w, HDC dc, const RECT& area, int64_t now) {
+D2D1_COLOR_F LevelColor(const DeviceStatus& d) {
+    if (!d.connected) return g_t.text3;
+    if (d.charging) return g_t.accent;
+    if (d.percent >= 0 && d.percent <= 20) return g_t.critical;
+    if (d.percent >= 0 && d.percent <= 35) return g_t.caution;
+    return g_t.success;
+}
+
+D2D1_COLOR_F BrandColorOf(const DeviceStatus& d) {
+    const Accent a = BrandOf(d);
+    if (a == Accent::None) return g_t.accent;
+    const BrandColor bc = AccentColor(a, g_light);
+    return D2D1_COLOR_F{ bc.r / 255.f, bc.g / 255.f, bc.b / 255.f, 1.f };
+}
+
+std::wstring PercentText(const DeviceStatus& d) {
+    if (d.percent >= 0) return std::to_wstring(d.percent) + L"%";
+    if (!d.levelText.empty()) return T(d.levelText);
+    return L"—";
+}
+
+struct StatusInfo {
+    std::wstring text;
+    D2D1_COLOR_F color;
+};
+
+StatusInfo StatusOf(const DeviceStatus& d) {
+    if (!d.connected) return { T(L"Disconnected"), g_t.text3 };
+    if (d.full || (d.charging && d.percent >= 100)) return { T(L"Fully charged"), g_t.success };
+    if (d.charging) return { T(L"Charging"), g_t.accent };
+    if (d.asleep) return { T(L"Sleeping"), g_t.caution };
+    if (IsLow(d)) return { T(L"Low battery"), g_t.critical };
+    if (d.percent >= 0 || !d.levelText.empty()) return { T(L"Connected"), g_t.success };
+    return { T(L"Reading unavailable"), g_t.text3 };
+}
+
+// Short names for earbud parts on the overview cards ("L 90%  R 90%  Case 60%").
+std::wstring ComponentsLine(const DeviceStatus& d) {
+    std::wstring out;
+    for (const auto& b : d.batteries) {
+        if (!out.empty()) out += L"   ";
+        out += b.name == L"Left" ? L"L" : b.name == L"Right" ? L"R" : T(b.name);
+        out += L" " + (b.percent >= 0 ? std::to_wstring(b.percent) + L"%" : std::wstring(L"—"));
+        if (b.charging) out += L" ⚡";
+    }
+    return out;
+}
+
+std::wstring DayRateText(double perDay) { return TF(L"~{day}%/day", { { L"day", OneDecimal(perDay) } }); }
+std::wstring HourRateText(double perHour) { return TF(L"~{hr}%/hr", { { L"hr", OneDecimal(perHour) } }); }
+
+// How fast a device drains and how long it has left. At its usual daily use once there is a day of readings since
+// the last charge (nights and breaks included: the time that says when to charge), otherwise at the current use,
+// which only knows the hours the device was in use and so is given per hour.
+struct Usage {
+    bool known = false, daily = false;
+    std::wstring rate, remaining, basis;
+    double hoursRemaining = 0, percentPerDay = 0;
+};
+
+Usage UsageOf(const DeviceStatus& d, const battery_intelligence::DrainRateResult& drain, int64_t now) {
+    Usage u;
+    if (d.charging) return u;
+    const auto daily = battery_history::EstimateDaily(g_store.For(d.key, now - battery_history::kDailyWindowSeconds, now), now);
+    if (daily.ready) {
+        u.known = u.daily = true;
+        u.rate = DayRateText(daily.percentPerDay);
+        u.percentPerDay = daily.percentPerDay;
+        // From the level shown now, like the current-use estimate (the latest reading can be up to 30 minutes old).
+        u.hoursRemaining = d.percent >= 0 ? d.percent / daily.percentPerDay * 24.0 : daily.hoursRemaining;
+        u.basis = T(L"At your usual daily use");
+    } else if (drain.hasData) {
+        u.known = true;
+        u.rate = HourRateText(drain.percentPerHour);
+        u.hoursRemaining = drain.hoursRemaining;
+        u.basis = T(L"While in use");
+    }
+    if (u.known) u.remaining = battery_intelligence::FormatDurationHours(u.hoursRemaining);
+    return u;
+}
+
+std::wstring Minutes(int minutes) { return TF(L"{minutes} min", { { L"minutes", std::to_wstring(minutes) } }); }
+
+void DeviceTile(const DeviceStatus& d, const D2D1_RECT_F& r, Font iconFont, float radius) {
+    const D2D1_COLOR_F c = d.connected ? BrandColorOf(d) : g_t.text3;
+    Fill(r, Alpha(c, g_light ? 0.12f : 0.16f), radius);
+    Text(KindGlyph(d.kind), r, iconFont, c, kCenter);
+}
+
+void EmptyState(const D2D1_RECT_F& area, const wchar_t* glyph, const std::wstring& text) {
+    const float cy = (area.top + area.bottom) / 2.f;
+    Text(glyph, R(area.left, cy - 52.f, area.right, cy - 8.f), kIconLarge, g_t.text3, kCenter);
+    Text(text, R(area.left + 24.f, cy, area.right - 24.f, cy + 24.f), kBody, g_t.text2, kCenter);
+}
+
+// ---------------- Layout constants ----------------
+
+constexpr float kPad = 24.f;      // page margin
+constexpr float kGap = 12.f;      // between cards
+constexpr float kHeaderH = 56.f;  // tab bar
+
+// ---------------- Header ----------------
+
+void PaintHeader(float width) {
+    const wchar_t* titles[] = { T(L"Overview"), T(L"Device Details"), T(L"Battery Comparison"), T(L"Charging History") };
+    const D2D1_RECT_F all = R(0, 0, width, kHeaderH);
+    float x = kPad - 12.f;
+    for (int i = 0; i < 4; i++) {
+        const bool active = i == g_selectedTab;
+        const float w = TextWidth(titles[i], kBodyStrong) + 24.f;
+        const D2D1_RECT_F r = R(x, 8.f, x + w, 48.f);
+        if (!active && Hovered(HitKind::Tab, i)) Fill(r, g_t.subtle, 6.f);
+        Text(titles[i], r, active ? kBodyStrong : kBody, active ? g_t.text : g_t.text2, kCenter);
+        if (active) {
+            const float cx = (r.left + r.right) / 2.f;
+            Fill(R(cx - 8.f, r.bottom - 3.f, cx + 8.f, r.bottom), g_t.accent, 1.5f);
+        }
+        AddHit(r, all, HitKind::Tab, i);
+        x = r.right + 4.f;
+    }
+
+    int connected = 0;
+    for (const auto& d : g_devices) connected += d.connected ? 1 : 0;
+    if (!g_devices.empty()) {
+        const std::wstring summary = TF(L"{connected} of {total} connected",
+                                        { { L"connected", std::to_wstring(connected) }, { L"total", std::to_wstring(g_devices.size()) } });
+        const float sw = TextWidth(summary, kCaption);
+        if (x + 24.f + sw < width - kPad) Text(summary, R(width - kPad - sw, 8.f, width - kPad, 48.f), kCaption, g_t.text3, kRight);
+    }
+    HLine(0, width, kHeaderH, g_t.divider);
+}
+
+// ---------------- Overview ----------------
+
+void PaintOverview(float width, float height, int64_t now) {
+    const D2D1_RECT_F area = R(0, kHeaderH + 1.f, width, height);
     if (g_devices.empty()) {
-        RECT r = area;
-        SelectObject(dc, g_fontRegular);
-        Text(dc, T(L"No devices connected or previously detected."), r, P().muted, DT_CENTER | DT_SINGLELINE | DT_VCENTER);
+        EmptyState(area, L"", T(L"No devices connected or previously detected."));
         return;
     }
 
-    const int pad = Ui(w, 14);
-    const int cardW = Ui(w, 390);
-    const int cardH = Ui(w, 175);
-    const int cols = std::max<int>(1, static_cast<int>(area.right - area.left - pad) / (cardW + pad));
+    const float cardMin = 300.f, cardH = 156.f;
+    const float avail = width - 2.f * kPad;
+    const int cols = std::max(1, static_cast<int>((avail + kGap) / (cardMin + kGap)));
+    const float cardW = (avail - (cols - 1) * kGap) / cols;
 
+    const float top = BeginRegion(kRegOverview, area) + 20.f;
+    float bottom = top;
     for (size_t i = 0; i < g_devices.size(); ++i) {
         const auto& d = g_devices[i];
-        int col = static_cast<int>(i % cols);
-        int row = static_cast<int>(i / cols);
+        const float left = kPad + (i % cols) * (cardW + kGap);
+        const float y = top + (i / cols) * (cardH + kGap);
+        const D2D1_RECT_F card = R(left, y, left + cardW, y + cardH);
+        bottom = card.bottom;
+        if (card.bottom < area.top || card.top > area.bottom) continue;
 
-        int left = area.left + pad + col * (cardW + pad);
-        int top = area.top + pad + row * (cardH + pad);
-        if (top + cardH > area.bottom + 100) break; // clipped
+        const bool hover = Hovered(HitKind::Card, static_cast<int>(i));
+        Card(card, hover);
+        AddHit(card, area, HitKind::Card, static_cast<int>(i));
+        const float right = card.right - 16.f;
+        const bool on = d.connected;
 
-        RECT cardRect{ left, top, left + cardW, top + cardH };
-        bool isSelected = (static_cast<int>(i) == g_selectedDeviceIndex);
-        COLORREF borderCol = isSelected ? P().blue : P().border;
-        RoundedRect(dc, cardRect, P().panel, borderCol, Ui(w, 12));
+        DeviceTile(d, R(left + 16.f, y + 16.f, left + 56.f, y + 56.f), kIcon, 8.f);
+        const StatusInfo st = StatusOf(d);
+        const float pillW = Pill(right, y + 17.f, st.text, st.color, true);
+        Text(d.name, R(left + 68.f, y + 15.f, right - pillW - 8.f, y + 37.f), kBodyStrong, on ? g_t.text : g_t.text2);
+        Text(T(d.via), R(left + 68.f, y + 37.f, right, y + 55.f), kCaption, g_t.text3);
 
-        // Brand color indicator strip on left
-        Accent acc = BrandOf(d);
-        BrandColor bc = AccentColor(acc, g_light);
-        COLORREF brandCol = acc != Accent::None ? RGB(bc.r, bc.g, bc.b) : P().blue;
-        RECT brandBar{ left + Ui(w, 8), top + Ui(w, 12), left + Ui(w, 12), top + cardH - Ui(w, 12) };
-        RoundedRect(dc, brandBar, brandCol, brandCol, 4);
-
-        // Header: Kind icon + Name
-        SelectObject(dc, g_fontBold);
-        std::wstring title = KindIcon(d.kind) + L"  " + d.name;
-        RECT nameRect{ left + Ui(w, 20), top + Ui(w, 12), left + cardW - Ui(w, 100), top + Ui(w, 36) };
-        Text(dc, title, nameRect, P().text);
-
-        // Status badge on top right
-        std::wstring statusStr;
-        COLORREF statusColor = P().muted;
-        if (!d.connected) {
-            statusStr = T(L"Disconnected");
-            statusColor = P().muted;
-        } else if (d.full || (d.charging && d.percent >= 100)) {
-            statusStr = T(L"Fully charged ✓");
-            statusColor = P().green;
-        } else if (d.charging) {
-            statusStr = T(L"Charging ⚡");
-            statusColor = P().blue;
-        } else if (d.asleep) {
-            statusStr = T(L"Sleeping");
-            statusColor = P().orange;
-        } else if (d.percent >= 0 && d.percent <= 20) {
-            statusStr = T(L"Low battery");
-            statusColor = P().red;
-        } else if (d.percent >= 0) {
-            statusStr = T(L"Connected");
-            statusColor = P().green;
-        } else {
-            statusStr = T(L"Reading unavailable");
-            statusColor = P().muted;
+        // Level, with the earbud parts or a week's sparkline beside it
+        const std::wstring pct = PercentText(d);
+        const D2D1_COLOR_F pctColor = !on ? g_t.text3 : IsLow(d) ? g_t.critical : g_t.text;
+        const float pctW = TextWidth(pct, kTitle);
+        Text(pct, R(left + 16.f, y + 66.f, left + 16.f + pctW + 2.f, y + 104.f), kTitle, pctColor);
+        float afterPct = left + 16.f + pctW + 6.f;
+        if (on && d.charging) {
+            Text(kGlyphBolt, R(afterPct, y + 74.f, afterPct + 20.f, y + 100.f), kIconSmall, g_t.accent);
+            afterPct += 22.f;
         }
-
-        SelectObject(dc, g_fontSmall);
-        RECT badgeRect{ left + cardW - Ui(w, 130), top + Ui(w, 12), left + cardW - Ui(w, 14), top + Ui(w, 34) };
-        Text(dc, statusStr, badgeRect, statusColor, DT_RIGHT | DT_SINGLELINE | DT_VCENTER);
-
-        // Subtitle: Connection type (via)
-        SelectObject(dc, g_fontSmall);
-        RECT viaRect{ left + Ui(w, 20), top + Ui(w, 36), left + cardW - Ui(w, 20), top + Ui(w, 52) };
-        Text(dc, T(d.via), viaRect, P().muted);
-
-        // Battery level display
-        int pct = d.percent;
-        COLORREF pctColor = (!d.charging && pct >= 0 && pct <= 20) ? P().red : (d.charging ? P().blue : P().text);
-        SelectObject(dc, g_fontValue);
-        std::wstring pctStr = pct >= 0 ? (std::to_wstring(pct) + L"%") : L"—";
-        RECT pctRect{ left + Ui(w, 20), top + Ui(w, 58), left + Ui(w, 100), top + Ui(w, 94) };
-        Text(dc, pctStr, pctRect, pctColor);
-
-        // Progress bar
-        RECT barRect{ left + Ui(w, 105), top + Ui(w, 70), left + cardW - Ui(w, 110), top + Ui(w, 82) };
-        COLORREF barFill = d.charging ? P().blue : (pct <= 20 ? P().red : (pct <= 35 ? P().orange : P().green));
-        DrawProgressBar(dc, barRect, std::max(0, pct), barFill, P().grid);
-
-        // Sparkline history graph on right
-        auto samples = g_store.For(d.key, now - 86400 * 7, now);
-        RECT sparkRect{ left + cardW - Ui(w, 100), top + Ui(w, 58), left + cardW - Ui(w, 16), top + Ui(w, 92) };
-        DrawSparkline(dc, sparkRect, samples, barFill);
-
-        // Multi-battery component line if available
-        int infoY = top + Ui(w, 102);
+        const auto samples = g_store.For(d.key, now - kWeek, now);
         if (!d.batteries.empty()) {
-            SelectObject(dc, g_fontSmall);
-            std::wstring compStr;
-            for (size_t b = 0; b < d.batteries.size(); ++b) {
-                if (b > 0) compStr += L"   ";
-                compStr += d.batteries[b].name + L": " +
-                           (d.batteries[b].percent >= 0 ? (std::to_wstring(d.batteries[b].percent) + L"%") : L"—") +
-                           (d.batteries[b].charging ? L" ⚡" : L"");
-            }
-            RECT compRect{ left + Ui(w, 20), infoY, left + cardW - Ui(w, 20), infoY + Ui(w, 20) };
-            Text(dc, compStr, compRect, P().text);
-            infoY += Ui(w, 22);
+            Text(ComponentsLine(d), R(afterPct + 8.f, y + 70.f, right, y + 100.f), kCaption, on ? g_t.text2 : g_t.text3, kRight);
+        } else if (samples.size() >= 2 && right - afterPct > 120.f) {
+            const int64_t from = std::max<int64_t>(samples.front().timestamp, now - kWeek);
+            HistoryLine(samples, R(right - 104.f, y + 72.f, right, y + 100.f), from, now, LevelColor(d), 1.5f, true);
         }
 
-        // Drain rate & remaining runtime summary
-        auto drain = battery_intelligence::CalculateDrainRate(d.key, d.name, samples, d.percent, d.charging, now);
-        std::wstring statsLine;
-        if (drain.hasData) {
-            statsLine = TF(L"Drain: {rate} · Remaining: ~{hrs} h", {
-                { L"rate", drain.rateLabel },
-                { L"hrs", std::to_wstring(static_cast<int>(std::round(drain.hoursRemaining))) }
-            });
-        } else if (d.charging) {
-            statsLine = T(L"Currently charging · Runtime estimate paused");
+        ProgressBar(R(left + 16.f, y + 112.f, right, y + 118.f), std::max(0, d.percent), LevelColor(d));
+
+        const auto drain = battery_intelligence::CalculateDrainRate(d.key, d.name, samples, d.percent, d.charging, now);
+        const Usage usage = UsageOf(d, drain, now);
+        std::wstring stats;
+        D2D1_COLOR_F statsColor = g_t.text2;
+        if (usage.known) {
+            stats = usage.rate + L"  ·  " + T(L"Remaining") + L" " + usage.remaining;
+        } else if (on && d.charging) {
+            stats = T(L"Currently charging · Runtime estimate paused");
         } else {
-            statsLine = TF(L"Drain: {reason}", { { L"reason", drain.statusReason } });
+            stats = TF(L"Drain: {reason}", { { L"reason", drain.statusReason } });
+            statsColor = g_t.text3;
         }
-
-        SelectObject(dc, g_fontSmall);
-        RECT statsRect{ left + Ui(w, 20), infoY, left + cardW - Ui(w, 20), infoY + Ui(w, 22) };
-        Text(dc, statsLine, statsRect, P().muted);
-
-        // Click prompt
-        RECT clickRect{ left + Ui(w, 20), top + cardH - Ui(w, 24), left + cardW - Ui(w, 20), top + cardH - Ui(w, 6) };
-        Text(dc, T(L"Click card for full device details →"), clickRect, P().blue, DT_RIGHT | DT_SINGLELINE | DT_VCENTER);
+        Text(stats, R(left + 16.f, y + 128.f, right, y + 146.f), kCaption, statsColor);
     }
+    EndRegion(kRegOverview, bottom + 24.f);
 }
 
-void PaintDetails(HWND w, HDC dc, const RECT& area, int64_t now) {
+// ---------------- Device details ----------------
+
+float StatTile(const D2D1_RECT_F& r, const std::wstring& label, const std::wstring& value, const std::wstring& sub,
+               const D2D1_COLOR_F& valueColor) {
+    Card(r);
+    Text(label, R(r.left + 14.f, r.top + 12.f, r.right - 14.f, r.top + 30.f), kCaption, g_t.text2);
+    Text(value, R(r.left + 14.f, r.top + 32.f, r.right - 14.f, r.top + 62.f), kSubtitle, valueColor);
+    Text(sub, R(r.left + 14.f, r.top + 64.f, r.right - 14.f, r.bottom - 8.f), kCaption, g_t.text3, kLeft, true);
+    return r.bottom;
+}
+
+void CardTitle(const std::wstring& title, const D2D1_RECT_F& card) {
+    Text(title, R(card.left + 16.f, card.top + 12.f, card.right - 16.f, card.top + 38.f), kBodyStrong, g_t.text);
+}
+
+void PaintDeviceList(float listRight, float top, float height) {
+    const D2D1_RECT_F area = R(0, top, listRight + 8.f, height);
+    float y = BeginRegion(kRegList, area) + 16.f;
+    for (size_t i = 0; i < g_devices.size(); ++i) {
+        const auto& d = g_devices[i];
+        const D2D1_RECT_F r = R(kPad - 8.f, y, listRight, y + 56.f);
+        const bool selected = static_cast<int>(i) == g_selectedDeviceIndex;
+        if (selected) Fill(r, g_t.subtleStrong, 6.f);
+        else if (Hovered(HitKind::ListItem, static_cast<int>(i))) Fill(r, g_t.subtle, 6.f);
+        if (selected) Fill(R(r.left, r.top + 18.f, r.left + 3.f, r.bottom - 18.f), g_t.accent, 1.5f);
+        AddHit(r, area, HitKind::ListItem, static_cast<int>(i));
+
+        DeviceTile(d, R(r.left + 12.f, y + 12.f, r.left + 44.f, y + 44.f), kIconSmall, 6.f);
+        const std::wstring pct = PercentText(d);
+        const float pctW = std::max(36.f, TextWidth(pct, kBodyStrong));
+        Text(d.name, R(r.left + 56.f, y + 9.f, r.right - pctW - 18.f, y + 29.f), kBody, d.connected ? g_t.text : g_t.text2);
+        Text(T(d.via), R(r.left + 56.f, y + 29.f, r.right - pctW - 18.f, y + 47.f), kCaption, g_t.text3);
+        Text(pct, R(r.right - pctW - 12.f, y, r.right - 12.f, y + 56.f), kBodyStrong, d.connected ? (IsLow(d) ? g_t.critical : g_t.text) : g_t.text3, kRight);
+        y += 58.f;
+    }
+    EndRegion(kRegList, y + 8.f);
+}
+
+void PaintDetails(float width, float height, int64_t now) {
+    const float top = kHeaderH + 1.f;
     if (g_devices.empty() || g_selectedDeviceIndex >= static_cast<int>(g_devices.size())) {
-        RECT r = area;
-        SelectObject(dc, g_fontRegular);
-        Text(dc, T(L"No device selected."), r, P().muted, DT_CENTER | DT_SINGLELINE | DT_VCENTER);
+        EmptyState(R(0, top, width, height), L"", T(L"No device selected."));
         return;
     }
+
+    const float listW = std::clamp(width * 0.26f, 220.f, 290.f);
+    PaintDeviceList(kPad + listW, top, height);
+    Fill(R(kPad + listW + 16.f, top + 16.f, kPad + listW + 16.f + Px(), height - 16.f), g_t.divider);
 
     const auto& d = g_devices[g_selectedDeviceIndex];
-    auto samples = g_store.For(d.key, now - 86400 * 30, now);
-    auto drain = battery_intelligence::CalculateDrainRate(d.key, d.name, samples, d.percent, d.charging, now);
-    auto fullRun = battery_intelligence::EstimateFullChargeRuntime(d.key, samples, now);
-    auto health = battery_intelligence::GetBatteryHealth(d.key, d);
-    auto chargeList = battery_intelligence::GetChargingHistory(d.key);
+    const auto samples = g_store.For(d.key, now - 86400 * 30, now);
+    const auto drain = battery_intelligence::CalculateDrainRate(d.key, d.name, samples, d.percent, d.charging, now);
+    const auto fullRun = battery_intelligence::EstimateFullChargeRuntime(d.key, samples, now);
+    const Usage usage = UsageOf(d, drain, now);
+    const auto health = battery_intelligence::GetBatteryHealth(d.key, d);
+    const auto sessions = battery_intelligence::GetChargingHistory(d.key);
 
-    const int pad = Ui(w, 18);
-    int y = area.top + pad;
+    const D2D1_RECT_F area = R(kPad + listW + 17.f, top, width, height);
+    const float x0 = area.left + 24.f, x1 = width - kPad;
+    float y = BeginRegion(kRegDetails, area) + 16.f;
 
-    // Header Card: Device Identity & Status
-    RECT headCard{ area.left + pad, y, area.right - pad, y + Ui(w, 100) };
-    RoundedRect(dc, headCard, P().panel, P().border, Ui(w, 12));
-
-    SelectObject(dc, g_fontTitle);
-    std::wstring headTitle = KindIcon(d.kind) + L"  " + d.name + L"  (" + KindToString(d.kind) + L")";
-    RECT nameRect{ headCard.left + Ui(w, 18), y + Ui(w, 14), headCard.right - Ui(w, 160), y + Ui(w, 46) };
-    Text(dc, headTitle, nameRect, P().text);
-
-    SelectObject(dc, g_fontRegular);
-    std::wstring sub = T(d.via) + L"  •  " + (d.connected ? T(L"Connected") : T(L"Disconnected")) +
-                       (d.charging ? (L"  •  " + std::wstring(T(L"Charging ⚡"))) : L"");
-    RECT subRect{ headCard.left + Ui(w, 18), y + Ui(w, 50), headCard.right - Ui(w, 160), y + Ui(w, 75) };
-    Text(dc, sub, subRect, P().muted);
-
-    // Large battery %
-    SelectObject(dc, g_fontTitle);
-    std::wstring pctStr = d.percent >= 0 ? (std::to_wstring(d.percent) + L"%") : L"—";
-    COLORREF pctColor = d.charging ? P().blue : (d.percent <= 20 ? P().red : P().text);
-    RECT bigPctRect{ headCard.right - Ui(w, 140), y + Ui(w, 14), headCard.right - Ui(w, 18), y + Ui(w, 75) };
-    Text(dc, pctStr, bigPctRect, pctColor, DT_RIGHT | DT_SINGLELINE | DT_VCENTER);
-
-    y += Ui(w, 112);
-
-    // Two-column layout for details
-    int colW = (area.right - area.left - 3 * pad) / 2;
-
-    // Left Column: Intelligence, Drain Rate, Runtime & Health
-    int leftX = area.left + pad;
-    int leftY = y;
-
-    // 1. Drain Rate Card
-    RECT drainCard{ leftX, leftY, leftX + colW, leftY + Ui(w, 130) };
-    RoundedRect(dc, drainCard, P().panel, P().border, Ui(w, 12));
-    SelectObject(dc, g_fontBold);
-    Text(dc, T(L"Battery Drain Rate"), RECT{ drainCard.left + Ui(w, 14), leftY + Ui(w, 10), drainCard.right - Ui(w, 14), leftY + Ui(w, 32) }, P().muted);
-
-    SelectObject(dc, g_fontRegular);
-    if (drain.hasData) {
-        SelectObject(dc, g_fontValue);
-        Text(dc, drain.rateLabel, RECT{ drainCard.left + Ui(w, 14), leftY + Ui(w, 32), drainCard.right - Ui(w, 14), leftY + Ui(w, 62) }, P().blue);
-        SelectObject(dc, g_fontSmall);
-        Text(dc, drain.summaryMessage, RECT{ drainCard.left + Ui(w, 14), leftY + Ui(w, 64), drainCard.right - Ui(w, 14), leftY + Ui(w, 118) }, P().text, DT_LEFT | DT_WORDBREAK);
-    } else {
-        SelectObject(dc, g_fontRegular);
-        std::wstring msg = drain.statusReason.empty() ? T(L"Insufficient reliable history.") : drain.statusReason;
-        Text(dc, msg, RECT{ drainCard.left + Ui(w, 14), leftY + Ui(w, 40), drainCard.right - Ui(w, 14), leftY + Ui(w, 80) }, P().muted);
-    }
-    leftY += Ui(w, 142);
-
-    // 2. Full-Charge Runtime & Battery Health Card
-    RECT runtimeCard{ leftX, leftY, leftX + colW, leftY + Ui(w, 145) };
-    RoundedRect(dc, runtimeCard, P().panel, P().border, Ui(w, 12));
-    SelectObject(dc, g_fontBold);
-    Text(dc, T(L"Full-Charge Runtime & Battery Health"), RECT{ runtimeCard.left + Ui(w, 14), leftY + Ui(w, 10), runtimeCard.right - Ui(w, 14), leftY + Ui(w, 32) }, P().muted);
-
-    SelectObject(dc, g_fontRegular);
-    std::wstring runStr = fullRun.hasEstimate
-        ? fullRun.displayLabel
-        : TF(L"Estimated full-charge runtime: {runtime}", { { L"runtime", T(L"Collecting data") } });
-    Text(dc, runStr, RECT{ runtimeCard.left + Ui(w, 14), leftY + Ui(w, 36), runtimeCard.right - Ui(w, 14), leftY + Ui(w, 58) }, P().text);
-
-    if (fullRun.hasEstimate) {
-        SelectObject(dc, g_fontSmall);
-        std::wstring sessDetail = fullRun.recentLabel + L"  •  " + fullRun.averageLabel;
-        Text(dc, sessDetail, RECT{ runtimeCard.left + Ui(w, 14), leftY + Ui(w, 60), runtimeCard.right - Ui(w, 14), leftY + Ui(w, 80) }, P().muted);
+    // Hero: level ring, name, kind and connection, status
+    {
+        const D2D1_RECT_F card = R(x0, y, x1, y + 132.f);
+        Card(card);
+        const float cx = x0 + 24.f + 44.f, cy = y + 66.f;
+        Ring(cx, cy, 42.f, 7.f, d.percent, LevelColor(d));
+        Text(PercentText(d), R(cx - 40.f, cy - 16.f, cx + 40.f, cy + 16.f), kSubtitle, d.connected ? g_t.text : g_t.text3, kCenter);
+        const float tx = x0 + 140.f;
+        Text(d.name, R(tx, y + 22.f, x1 - 16.f, y + 50.f), kSubtitle, g_t.text);
+        Text(KindToString(d.kind) + L"  ·  " + T(d.via), R(tx, y + 50.f, x1 - 16.f, y + 72.f), kBody, g_t.text2);
+        const StatusInfo st = StatusOf(d);
+        Pill(tx, y + 84.f, st.text, st.color, false);
+        y = card.bottom + kGap;
     }
 
-    // Health line
-    SelectObject(dc, g_fontRegular);
-    std::wstring healthStr = TF(L"Battery Health: {status}", { { L"status", health.displayText } });
-    if (health.supported && health.designCapacityMwh > 0) {
-        healthStr += TF(L" ({full}/{design} mWh)", {
-            { L"full", std::to_wstring(health.fullChargeCapacityMwh) },
-            { L"design", std::to_wstring(health.designCapacityMwh) }
-        });
+    // Key figures
+    {
+        const float w = x1 - x0;
+        const int cols = w >= 640.f ? 4 : 2;
+        const float tileW = (w - (cols - 1) * kGap) / cols, tileH = 104.f;
+        struct Tile { std::wstring label, value, sub; D2D1_COLOR_F color; };
+        std::vector<Tile> tiles;
+        if (usage.known)
+            tiles.push_back({ T(L"Drain Rate"), usage.rate, usage.basis, g_t.text });
+        else
+            tiles.push_back({ T(L"Drain Rate"), L"—", d.charging ? T(L"Charging") : drain.statusReason, g_t.text3 });
+        tiles.push_back({ T(L"Remaining"), usage.known ? usage.remaining : std::wstring(L"—"), usage.basis, usage.known ? g_t.text : g_t.text3 });
+        if (usage.daily) {  // a full charge at the usual daily use
+            tiles.push_back({ T(L"Full charge"), battery_intelligence::FormatDurationHours(100.0 / usage.percentPerDay * 24.0),
+                              usage.basis, g_t.text });
+        } else {
+            const double runHours = fullRun.averageHours > 0 ? fullRun.averageHours : fullRun.mostRecentHours;
+            tiles.push_back({ T(L"Full charge"), fullRun.hasEstimate ? battery_intelligence::FormatDurationHours(runHours) : std::wstring(L"—"),
+                              fullRun.hasEstimate ? fullRun.recentLabel : T(L"Collecting data"), fullRun.hasEstimate ? g_t.text : g_t.text3 });
+        }
+        std::wstring capacity;
+        if (health.supported && health.designCapacityMwh > 0)
+            capacity = std::to_wstring(health.fullChargeCapacityMwh) + L" / " + std::to_wstring(health.designCapacityMwh) + L" mWh";
+        tiles.push_back({ T(L"Battery health"), health.healthPercent >= 0 ? std::to_wstring(health.healthPercent) + L"%" : std::wstring(L"—"),
+                          health.healthPercent >= 0 ? capacity : health.displayText, health.healthPercent >= 0 ? g_t.text : g_t.text3 });
+        for (size_t i = 0; i < tiles.size(); i++) {
+            const float tx = x0 + (i % cols) * (tileW + kGap);
+            const float ty = y + (i / cols) * (tileH + kGap);
+            StatTile(R(tx, ty, tx + tileW, ty + tileH), tiles[i].label, tiles[i].value, tiles[i].sub, tiles[i].color);
+        }
+        y += ((tiles.size() + cols - 1) / cols) * (tileH + kGap);
     }
-    Text(dc, healthStr, RECT{ runtimeCard.left + Ui(w, 14), leftY + Ui(w, 86), runtimeCard.right - Ui(w, 14), leftY + Ui(w, 110) },
-         health.supported ? P().green : P().muted);
 
-    SelectObject(dc, g_fontSmall);
-    Text(dc, T(L"* Health tracking applies only when hardware reports valid capacity data."),
-         RECT{ runtimeCard.left + Ui(w, 14), leftY + Ui(w, 112), runtimeCard.right - Ui(w, 14), leftY + Ui(w, 136) }, P().muted);
-
-    leftY += Ui(w, 157);
-
-    // Multi-battery component card if applicable
+    // Separate batteries (earbuds and their case)
     if (!d.batteries.empty()) {
-        RECT compCard{ leftX, leftY, leftX + colW, leftY + Ui(w, 100) };
-        RoundedRect(dc, compCard, P().panel, P().border, Ui(w, 12));
-        SelectObject(dc, g_fontBold);
-        Text(dc, T(L"Independent Battery Components"), RECT{ compCard.left + Ui(w, 14), leftY + Ui(w, 10), compCard.right - Ui(w, 14), leftY + Ui(w, 32) }, P().muted);
-
-        int cy = leftY + Ui(w, 38);
-        SelectObject(dc, g_fontRegular);
+        const float rowH = 36.f;
+        const D2D1_RECT_F card = R(x0, y, x1, y + 50.f + rowH * d.batteries.size() + 8.f);
+        Card(card);
+        CardTitle(T(L"Independent Battery Components"), card);
+        float ry = y + 50.f;
         for (const auto& b : d.batteries) {
-            std::wstring compLine = b.name + L": " + (b.percent >= 0 ? (std::to_wstring(b.percent) + L"%") : L"—") +
-                                    (b.charging ? (L" (" + std::wstring(T(L"Charging ⚡")) + L")") : L"");
-            Text(dc, compLine, RECT{ compCard.left + Ui(w, 16), cy, compCard.right - Ui(w, 16), cy + Ui(w, 22) }, P().text);
-            cy += Ui(w, 22);
+            const D2D1_COLOR_F c = !d.connected ? g_t.text3 : b.charging ? g_t.accent : (b.percent >= 0 && b.percent <= 20 ? g_t.critical : g_t.success);
+            Text(T(b.name), R(x0 + 16.f, ry, x0 + 120.f, ry + rowH), kBody, g_t.text);
+            ProgressBar(R(x0 + 128.f, ry + rowH / 2.f - 3.f, x1 - 112.f, ry + rowH / 2.f + 3.f), std::max(0, b.percent), c);
+            const std::wstring v = b.percent >= 0 ? std::to_wstring(b.percent) + L"%" : std::wstring(L"—");
+            Text(v, R(x1 - 80.f, ry, x1 - 16.f, ry + rowH), kBodyStrong, g_t.text, kRight);
+            if (b.charging) Text(kGlyphBolt, R(x1 - 100.f, ry, x1 - 80.f, ry + rowH), kIconSmall, g_t.accent, kCenter);
+            ry += rowH;
         }
+        y = card.bottom + kGap;
     }
 
-    // Right Column: Battery History & Charging Log
-    int rightX = leftX + colW + pad;
-    int rightY = y;
-
-    // 1. History Chart Card
-    RECT chartCard{ rightX, rightY, rightX + colW, rightY + Ui(w, 190) };
-    RoundedRect(dc, chartCard, P().panel, P().border, Ui(w, 12));
-    SelectObject(dc, g_fontBold);
-    Text(dc, T(L"Battery History Trend (Last 7 Days)"), RECT{ chartCard.left + Ui(w, 14), rightY + Ui(w, 10), chartCard.right - Ui(w, 14), rightY + Ui(w, 32) }, P().muted);
-
-    RECT plotArea{ chartCard.left + Ui(w, 14), rightY + Ui(w, 40), chartCard.right - Ui(w, 14), chartCard.bottom - Ui(w, 30) };
-    RoundedRect(dc, plotArea, P().card, P().grid, 6);
-    DrawSparkline(dc, plotArea, samples, P().blue);
-
-    SelectObject(dc, g_fontSmall);
-    Text(dc, T(L"7 days ago"), RECT{ plotArea.left, chartCard.bottom - Ui(w, 24), plotArea.left + Ui(w, 100), chartCard.bottom - Ui(w, 4) }, P().muted);
-    Text(dc, T(L"Now"), RECT{ plotArea.right - Ui(w, 60), chartCard.bottom - Ui(w, 24), plotArea.right, chartCard.bottom - Ui(w, 4) }, P().muted, DT_RIGHT | DT_SINGLELINE | DT_VCENTER);
-
-    rightY += Ui(w, 202);
-
-    // 2. Charging Sessions for this Device
-    RECT chgCard{ rightX, rightY, rightX + colW, rightY + Ui(w, 180) };
-    RoundedRect(dc, chgCard, P().panel, P().border, Ui(w, 12));
-    SelectObject(dc, g_fontBold);
-    Text(dc, T(L"Recent Charging Sessions"), RECT{ chgCard.left + Ui(w, 14), rightY + Ui(w, 10), chgCard.right - Ui(w, 14), rightY + Ui(w, 32) }, P().muted);
-
-    SelectObject(dc, g_fontSmall);
-    int rowY = rightY + Ui(w, 36);
-    if (chargeList.empty()) {
-        Text(dc, T(L"No charging sessions recorded yet."), RECT{ chgCard.left + Ui(w, 14), rowY, chgCard.right - Ui(w, 14), rowY + Ui(w, 25) }, P().muted);
-    } else {
-        // Table header
-        Text(dc, T(L"Date"), RECT{ chgCard.left + Ui(w, 14), rowY, chgCard.left + Ui(w, 90), rowY + Ui(w, 20) }, P().muted);
-        Text(dc, T(L"Start → End"), RECT{ chgCard.left + Ui(w, 95), rowY, chgCard.left + Ui(w, 190), rowY + Ui(w, 20) }, P().muted);
-        Text(dc, T(L"Duration"), RECT{ chgCard.left + Ui(w, 195), rowY, chgCard.left + Ui(w, 270), rowY + Ui(w, 20) }, P().muted);
-        Text(dc, T(L"Status"), RECT{ chgCard.left + Ui(w, 275), rowY, chgCard.right - Ui(w, 14), rowY + Ui(w, 20) }, P().muted);
-        rowY += Ui(w, 22);
-
-        size_t showCount = std::min<size_t>(chargeList.size(), 4);
-        for (size_t s = 0; s < showCount; ++s) {
-            const auto& sess = chargeList[s];
-            std::time_t t = static_cast<std::time_t>(sess.startTime);
-            std::tm tmVal{};
-            localtime_s(&tmVal, &t);
-            wchar_t dateBuf[32]{};
-            wcsftime(dateBuf, 32, L"%b %d", &tmVal);
-
-            std::wstring range = std::to_wstring(sess.startPercent) + L"% → " + std::to_wstring(sess.endPercent) + L"%";
-            std::wstring dur = TF(L"{minutes} min", { { L"minutes", std::to_wstring(sess.durationMinutes) } });
-            std::wstring status = sess.completed ? T(L"Completed ✓") : T(L"Interrupted");
-
-            Text(dc, dateBuf, RECT{ chgCard.left + Ui(w, 14), rowY, chgCard.left + Ui(w, 90), rowY + Ui(w, 20) }, P().text);
-            Text(dc, range, RECT{ chgCard.left + Ui(w, 95), rowY, chgCard.left + Ui(w, 190), rowY + Ui(w, 20) }, P().text);
-            Text(dc, dur, RECT{ chgCard.left + Ui(w, 195), rowY, chgCard.left + Ui(w, 270), rowY + Ui(w, 20) }, P().text);
-            Text(dc, status, RECT{ chgCard.left + Ui(w, 275), rowY, chgCard.right - Ui(w, 14), rowY + Ui(w, 20) }, sess.completed ? P().green : P().muted);
-            rowY += Ui(w, 22);
-        }
+    const std::wstring summary =
+        usage.daily ? TF(L"{name} uses about {rate}% a day at your usual use, nights and breaks included. Time left at that rate: {time}",
+                         { { L"name", d.name }, { L"rate", OneDecimal(usage.percentPerDay) }, { L"time", usage.remaining } })
+        : drain.hasData ? drain.summaryMessage : std::wstring();
+    if (!summary.empty()) {
+        const float h = TextHeight(summary, kCaption, x1 - x0 - 8.f);
+        Text(summary, R(x0 + 4.f, y, x1 - 4.f, y + h + 2.f), kCaption, g_t.text2, kLeft, true);
+        y += h + 16.f;
     }
+
+    // History chart
+    {
+        const D2D1_RECT_F card = R(x0, y, x1, y + 240.f);
+        Card(card);
+        CardTitle(T(L"Battery History Trend (Last 7 Days)"), card);
+        const D2D1_RECT_F plot = R(x0 + 56.f, y + 54.f, x1 - 20.f, card.bottom - 40.f);
+        for (int level : { 100, 50, 0 }) {
+            const float ly = plot.bottom - (plot.bottom - plot.top) * level / 100.f;
+            HLine(plot.left, plot.right, ly, g_t.divider);
+            Text(std::to_wstring(level) + L"%", R(x0 + 12.f, ly - 9.f, plot.left - 10.f, ly + 9.f), kCaption, g_t.text3, kRight);
+        }
+        const int64_t from = now - kWeek;
+        std::vector<battery_history::Sample> week;
+        for (const auto& s : samples)
+            if (s.timestamp >= from) week.push_back(s);
+        if (week.size() >= 2) HistoryLine(week, plot, from, now, g_t.accent, 2.f, true);
+        else {
+            const std::wstring msg = T(L"Collecting data");
+            const float mw = TextWidth(msg, kCaption) + 24.f, cx = (plot.left + plot.right) / 2.f, cy = (plot.top + plot.bottom) / 2.f;
+            Fill(R(cx - mw / 2.f, cy - 14.f, cx + mw / 2.f, cy + 14.f), g_t.card, 14.f);
+            Text(msg, R(cx - mw / 2.f, cy - 14.f, cx + mw / 2.f, cy + 14.f), kCaption, g_t.text3, kCenter);
+        }
+        Text(T(L"7 days ago"), R(plot.left, plot.bottom + 8.f, plot.left + 160.f, plot.bottom + 26.f), kCaption, g_t.text3);
+        Text(T(L"Now"), R(plot.right - 160.f, plot.bottom + 8.f, plot.right, plot.bottom + 26.f), kCaption, g_t.text3, kRight);
+        y = card.bottom + kGap;
+    }
+
+    // This device's recent charging sessions
+    {
+        const size_t shown = std::min<size_t>(sessions.size(), 5);
+        const float rowH = 40.f;
+        const D2D1_RECT_F card = R(x0, y, x1, y + 50.f + (shown ? 32.f + rowH * shown : 40.f) + 8.f);
+        Card(card);
+        CardTitle(T(L"Recent Charging Sessions"), card);
+        float ry = y + 48.f;
+        if (!shown) {
+            Text(T(L"No charging sessions recorded yet."), R(x0 + 16.f, ry, x1 - 16.f, ry + 32.f), kCaption, g_t.text2);
+        } else {
+            const float cw = x1 - x0 - 32.f;
+            const float c0 = x0 + 16.f, c1 = c0 + cw * 0.30f, c2 = c0 + cw * 0.56f, c3 = c0 + cw * 0.76f;
+            Text(T(L"Date"), R(c0, ry, c1 - 8.f, ry + 24.f), kCaption, g_t.text3);
+            Text(T(L"Start → End"), R(c1, ry, c2 - 8.f, ry + 24.f), kCaption, g_t.text3);
+            Text(T(L"Duration"), R(c2, ry, c3 - 8.f, ry + 24.f), kCaption, g_t.text3);
+            Text(T(L"Status"), R(c3, ry, x1 - 16.f, ry + 24.f), kCaption, g_t.text3);
+            ry += 32.f;
+            for (size_t s = 0; s < shown; ++s) {
+                const auto& sess = sessions[s];
+                HLine(x0 + 16.f, x1 - 16.f, ry, g_t.divider);
+                Text(LocalDate(sess.startTime, false), R(c0, ry, c1 - 8.f, ry + rowH), kBody, g_t.text);
+                Text(std::to_wstring(sess.startPercent) + L"% → " + std::to_wstring(sess.endPercent) + L"%", R(c1, ry, c2 - 8.f, ry + rowH), kBody, g_t.text);
+                Text(Minutes(sess.durationMinutes), R(c2, ry, c3 - 8.f, ry + rowH), kBody, g_t.text2);
+                Pill(c3, ry + (rowH - 22.f) / 2.f, sess.completed ? T(L"Completed ✓") : T(L"Interrupted"),
+                     sess.completed ? g_t.success : g_t.caution, false);
+                ry += rowH;
+            }
+        }
+        y = card.bottom + kGap;
+    }
+
+    const std::wstring note = T(L"* Health tracking applies only when hardware reports valid capacity data.");
+    const float noteH = TextHeight(note, kCaption, x1 - x0 - 8.f);
+    Text(note, R(x0 + 4.f, y + 4.f, x1 - 4.f, y + 6.f + noteH), kCaption, g_t.text3, kLeft, true);
+    y += noteH + 28.f;
+    EndRegion(kRegDetails, y);
 }
 
-void PaintComparison(HWND w, HDC dc, const RECT& area, int64_t now) {
-    const int pad = Ui(w, 18);
-    int y = area.top + pad;
+// ---------------- Comparison and history (tables) ----------------
 
-    SelectObject(dc, g_fontTitle);
-    Text(dc, T(L"Battery Consumption Comparison"), RECT{ area.left + pad, y, area.right - pad, y + Ui(w, 36) }, P().text);
+float PageHeading(float y, const std::wstring& title, const std::wstring& description, float x0, float x1) {
+    Text(title, R(x0, y, x1, y + 30.f), kSubtitle, g_t.text);
+    y += 32.f;
+    const float h = TextHeight(description, kCaption, x1 - x0);
+    Text(description, R(x0, y, x1, y + h + 2.f), kCaption, g_t.text2, kLeft, true);
+    return y + h + 16.f;
+}
 
-    SelectObject(dc, g_fontSmall);
-    Text(dc, T(L"Compare battery consumption across devices over comparable observation periods."),
-         RECT{ area.left + pad, y + Ui(w, 34), area.right - pad, y + Ui(w, 54) }, P().muted);
+void PaintComparison(float width, float height, int64_t now) {
+    const D2D1_RECT_F area = R(0, kHeaderH + 1.f, width, height);
+    const float x0 = kPad, x1 = width - kPad;
+    float y = BeginRegion(kRegCompare, area) + 20.f;
+    y = PageHeading(y, T(L"Battery Consumption Comparison"),
+                    T(L"Compare battery consumption across devices over comparable observation periods."), x0, x1);
 
-    y += Ui(w, 64);
+    // Info bar
+    {
+        const std::wstring notice = T(L"Notice: Comparisons are percentage-based (%/day). Devices with larger battery capacities may consume more energy (mWh) per percentage point.");
+        const float th = TextHeight(notice, kCaption, x1 - x0 - 60.f);
+        const D2D1_RECT_F bar = R(x0, y, x1, y + std::max(44.f, th + 24.f));
+        Fill(bar, Alpha(g_t.accent, g_light ? 0.08f : 0.10f), 8.f);
+        Outline(bar, Alpha(g_t.accent, 0.28f), 8.f, Px());
+        Text(kGlyphInfo, R(x0 + 14.f, bar.top + 12.f, x0 + 34.f, bar.top + 32.f), kIconSmall, g_t.accent, kCenter);
+        Text(notice, R(x0 + 46.f, bar.top + 12.f, x1 - 14.f, bar.bottom - 8.f), kCaption, g_t.text, kLeft, true);
+        y = bar.bottom + 16.f;
+    }
 
-    auto list = battery_intelligence::CompareConsumption(g_devices, g_store, now, g_filterKind);
+    const auto list = battery_intelligence::CompareConsumption(g_devices, g_store, now, g_filterKind);
+    double maxDay = 0;
+    for (const auto& item : list) maxDay = std::max(maxDay, item.hasData ? item.percentPerDay : 0.0);
 
-    // Disclaimer alert box
-    RECT alertBox{ area.left + pad, y, area.right - pad, y + Ui(w, 48) };
-    RoundedRect(dc, alertBox, P().card, P().border, 8);
-    SelectObject(dc, g_fontSmall);
-    Text(dc, T(L"Notice: Comparisons are percentage-based (%/day). Devices with larger battery capacities may consume more energy (mWh) per percentage point."),
-         RECT{ alertBox.left + Ui(w, 12), alertBox.top + Ui(w, 6), alertBox.right - Ui(w, 12), alertBox.bottom - Ui(w, 6) }, P().muted, DT_LEFT | DT_WORDBREAK);
-
-    y += Ui(w, 62);
-
-    // Comparison Table
-    RECT tableHead{ area.left + pad, y, area.right - pad, y + Ui(w, 30) };
-    RoundedRect(dc, tableHead, P().panel, P().border, 6);
-    SelectObject(dc, g_fontBold);
-    Text(dc, T(L"Device"), RECT{ tableHead.left + Ui(w, 16), y, tableHead.left + Ui(w, 240), y + Ui(w, 30) }, P().muted);
-    Text(dc, T(L"Category"), RECT{ tableHead.left + Ui(w, 245), y, tableHead.left + Ui(w, 350), y + Ui(w, 30) }, P().muted);
-    Text(dc, T(L"Drain Rate"), RECT{ tableHead.left + Ui(w, 355), y, tableHead.left + Ui(w, 500), y + Ui(w, 30) }, P().muted);
-    Text(dc, T(L"Est. Full Runtime"), RECT{ tableHead.left + Ui(w, 505), y, tableHead.right - Ui(w, 16), y + Ui(w, 30) }, P().muted);
-
-    y += Ui(w, 36);
-
-    SelectObject(dc, g_fontRegular);
+    const float headH = 40.f, rowH = 56.f;
+    const D2D1_RECT_F card = R(x0, y, x1, y + headH + rowH * std::max<size_t>(list.size(), 1));
+    Card(card);
+    const float cw = x1 - x0 - 32.f;
+    const float c0 = x0 + 16.f, c1 = c0 + cw * 0.38f, c2 = c0 + cw * 0.54f, c3 = c0 + cw * 0.80f;
+    Text(T(L"Device"), R(c0, y, c1 - 12.f, y + headH), kCaptionStrong, g_t.text2);
+    Text(T(L"Category"), R(c1, y, c2 - 12.f, y + headH), kCaptionStrong, g_t.text2);
+    Text(T(L"Drain Rate"), R(c2, y, c3 - 12.f, y + headH), kCaptionStrong, g_t.text2);
+    Text(T(L"Est. Full Runtime"), R(c3, y, x1 - 16.f, y + headH), kCaptionStrong, g_t.text2);
+    float ry = y + headH;
+    if (list.empty()) Text(T(L"No devices connected or previously detected."), R(c0, ry, x1 - 16.f, ry + rowH), kBody, g_t.text2);
     for (const auto& item : list) {
-        RECT rowRect{ area.left + pad, y, area.right - pad, y + Ui(w, 42) };
-        RoundedRect(dc, rowRect, P().panel, P().grid, 6);
-
-        Text(dc, item.name, RECT{ rowRect.left + Ui(w, 16), y, rowRect.left + Ui(w, 240), y + Ui(w, 42) }, P().text);
-        Text(dc, KindToString(item.kind), RECT{ rowRect.left + Ui(w, 245), y, rowRect.left + Ui(w, 350), y + Ui(w, 42) }, P().muted);
-        Text(dc, item.rateText, RECT{ rowRect.left + Ui(w, 355), y, rowRect.left + Ui(w, 500), y + Ui(w, 42) }, item.hasData ? P().blue : P().muted);
-        Text(dc, item.runtimeText, RECT{ rowRect.left + Ui(w, 505), y, rowRect.right - Ui(w, 16), y + Ui(w, 42) }, item.hasData ? P().green : P().muted);
-
-        y += Ui(w, 48);
+        HLine(x0 + 1.f, x1 - 1.f, ry, g_t.divider);
+        const DeviceStatus* dev = nullptr;
+        for (const auto& d : g_devices)
+            if (d.key == item.key) dev = &d;
+        DeviceStatus fallback;
+        fallback.kind = item.kind;
+        fallback.name = item.name;
+        DeviceTile(dev ? *dev : fallback, R(c0, ry + 12.f, c0 + 32.f, ry + 44.f), kIconSmall, 6.f);
+        Text(item.name, R(c0 + 44.f, ry, c1 - 12.f, ry + rowH), kBody, g_t.text);
+        Text(KindToString(item.kind), R(c1, ry, c2 - 12.f, ry + rowH), kBody, g_t.text2);
+        if (item.hasData) {
+            Text(item.daily ? DayRateText(item.percentPerDay) : HourRateText(item.percentPerHour), R(c2, ry + 8.f, c3 - 12.f, ry + 32.f), kBody, g_t.text);
+            const float barMax = c3 - 24.f - c2;
+            const float share = maxDay > 0 ? static_cast<float>(item.percentPerDay / maxDay) : 0.f;
+            Fill(R(c2, ry + 36.f, c2 + barMax, ry + 40.f), g_t.track, 2.f);
+            Fill(R(c2, ry + 36.f, c2 + std::max(4.f, barMax * share), ry + 40.f), g_t.accent, 2.f);
+            Text(item.runtimeText, R(c3, ry, x1 - 16.f, ry + rowH), kBodyStrong, g_t.text);
+        } else {
+            Text(item.rateText, R(c2, ry, c3 - 12.f, ry + rowH), kBody, g_t.text3);
+            Text(L"—", R(c3, ry, x1 - 16.f, ry + rowH), kBody, g_t.text3);
+        }
+        ry += rowH;
     }
+    EndRegion(kRegCompare, card.bottom + 24.f);
 }
 
-void PaintChargingHistory(HWND w, HDC dc, const RECT& area) {
-    const int pad = Ui(w, 18);
-    int y = area.top + pad;
+void PaintChargingHistory(float width, float height) {
+    const D2D1_RECT_F area = R(0, kHeaderH + 1.f, width, height);
+    const float x0 = kPad, x1 = width - kPad;
+    float y = BeginRegion(kRegHistory, area) + 20.f;
+    y = PageHeading(y, T(L"Charging Session History"), T(L"Locally recorded charging sessions across all wireless devices."), x0, x1);
 
-    SelectObject(dc, g_fontTitle);
-    Text(dc, T(L"Charging Session History"), RECT{ area.left + pad, y, area.right - pad, y + Ui(w, 36) }, P().text);
-
-    SelectObject(dc, g_fontSmall);
-    Text(dc, T(L"Locally recorded charging sessions across all wireless devices."),
-         RECT{ area.left + pad, y + Ui(w, 34), area.right - pad, y + Ui(w, 54) }, P().muted);
-
-    y += Ui(w, 64);
-
-    auto sessions = battery_intelligence::GetAllChargingHistory();
-
-    // Table Header
-    RECT tableHead{ area.left + pad, y, area.right - pad, y + Ui(w, 32) };
-    RoundedRect(dc, tableHead, P().panel, P().border, 6);
-    SelectObject(dc, g_fontBold);
-    Text(dc, T(L"Date & Time"), RECT{ tableHead.left + Ui(w, 16), y, tableHead.left + Ui(w, 150), y + Ui(w, 32) }, P().muted);
-    Text(dc, T(L"Device"), RECT{ tableHead.left + Ui(w, 155), y, tableHead.left + Ui(w, 380), y + Ui(w, 32) }, P().muted);
-    Text(dc, T(L"Start → End Level"), RECT{ tableHead.left + Ui(w, 385), y, tableHead.left + Ui(w, 520), y + Ui(w, 32) }, P().muted);
-    Text(dc, T(L"Duration"), RECT{ tableHead.left + Ui(w, 525), y, tableHead.left + Ui(w, 620), y + Ui(w, 32) }, P().muted);
-    Text(dc, T(L"Outcome"), RECT{ tableHead.left + Ui(w, 625), y, tableHead.right - Ui(w, 16), y + Ui(w, 32) }, P().muted);
-
-    y += Ui(w, 38);
-
+    const auto sessions = battery_intelligence::GetAllChargingHistory();
     if (sessions.empty()) {
-        SelectObject(dc, g_fontRegular);
-        RECT noRec{ area.left + pad, y + Ui(w, 20), area.right - pad, y + Ui(w, 60) };
-        Text(dc, T(L"No charging sessions recorded yet. Plug in a device to record history."), noRec, P().muted, DT_CENTER | DT_SINGLELINE | DT_VCENTER);
+        const D2D1_RECT_F card = R(x0, y, x1, y + 180.f);
+        Card(card);
+        EmptyState(R(card.left, card.top + 20.f, card.right, card.bottom), kGlyphHistory,
+                   T(L"No charging sessions recorded yet. Plug in a device to record history."));
+        EndRegion(kRegHistory, card.bottom + 24.f);
         return;
     }
 
-    SelectObject(dc, g_fontRegular);
-    size_t limit = std::min<size_t>(sessions.size(), 12);
-    for (size_t i = 0; i < limit; ++i) {
-        const auto& s = sessions[i];
-        RECT rowRect{ area.left + pad, y, area.right - pad, y + Ui(w, 36) };
-        RoundedRect(dc, rowRect, P().panel, P().grid, 6);
-
-        std::time_t t = static_cast<std::time_t>(s.startTime);
-        std::tm tmVal{};
-        localtime_s(&tmVal, &t);
-        wchar_t dateBuf[64]{};
-        wcsftime(dateBuf, 64, L"%Y-%m-%d %H:%M", &tmVal);
-
-        std::wstring levelStr = std::to_wstring(s.startPercent) + L"% → " + std::to_wstring(s.endPercent) + L"% (+" +
-                                std::to_wstring(s.endPercent - s.startPercent) + L"%)";
-        std::wstring durStr = TF(L"{minutes} min", { { L"minutes", std::to_wstring(s.durationMinutes) } });
-        std::wstring outStr = s.completed ? T(L"Completed ✓") : T(L"Interrupted");
-
-        Text(dc, dateBuf, RECT{ rowRect.left + Ui(w, 16), y, rowRect.left + Ui(w, 150), y + Ui(w, 36) }, P().muted);
-        Text(dc, s.deviceName, RECT{ rowRect.left + Ui(w, 155), y, rowRect.left + Ui(w, 380), y + Ui(w, 36) }, P().text);
-        Text(dc, levelStr, RECT{ rowRect.left + Ui(w, 385), y, rowRect.left + Ui(w, 520), y + Ui(w, 36) }, P().text);
-        Text(dc, durStr, RECT{ rowRect.left + Ui(w, 525), y, rowRect.left + Ui(w, 620), y + Ui(w, 36) }, P().text);
-        Text(dc, outStr, RECT{ rowRect.left + Ui(w, 625), y, rowRect.right - Ui(w, 16), y + Ui(w, 36) }, s.completed ? P().green : P().orange);
-
-        y += Ui(w, 42);
+    const float headH = 40.f, rowH = 52.f;
+    const D2D1_RECT_F card = R(x0, y, x1, y + headH + rowH * sessions.size());
+    Card(card);
+    const float cw = x1 - x0 - 32.f;
+    const float c0 = x0 + 16.f, c1 = c0 + cw * 0.22f, c2 = c0 + cw * 0.52f, c3 = c0 + cw * 0.72f, c4 = c0 + cw * 0.84f;
+    Text(T(L"Date & Time"), R(c0, y, c1 - 12.f, y + headH), kCaptionStrong, g_t.text2);
+    Text(T(L"Device"), R(c1, y, c2 - 12.f, y + headH), kCaptionStrong, g_t.text2);
+    Text(T(L"Start → End Level"), R(c2, y, c3 - 12.f, y + headH), kCaptionStrong, g_t.text2);
+    Text(T(L"Duration"), R(c3, y, c4 - 12.f, y + headH), kCaptionStrong, g_t.text2);
+    Text(T(L"Outcome"), R(c4, y, x1 - 16.f, y + headH), kCaptionStrong, g_t.text2);
+    float ry = y + headH;
+    for (const auto& s : sessions) {
+        HLine(x0 + 1.f, x1 - 1.f, ry, g_t.divider);
+        if (ry + rowH >= area.top && ry <= area.bottom) {
+            Text(LocalDate(s.startTime, true), R(c0, ry, c1 - 12.f, ry + rowH), kBody, g_t.text2);
+            Text(s.deviceName, R(c1, ry, c2 - 12.f, ry + rowH), kBody, g_t.text);
+            const std::wstring range = std::to_wstring(s.startPercent) + L"% → " + std::to_wstring(s.endPercent) + L"%";
+            const float rw = TextWidth(range, kBody);
+            Text(range, R(c2, ry, c3 - 12.f, ry + rowH), kBody, g_t.text);
+            const int gained = s.endPercent - s.startPercent;
+            if (c2 + rw + 48.f < c3 - 12.f && gained > 0)
+                Text(L"+" + std::to_wstring(gained) + L"%", R(c2 + rw + 8.f, ry, c3 - 12.f, ry + rowH), kCaption, g_t.success);
+            Text(Minutes(s.durationMinutes), R(c3, ry, c4 - 12.f, ry + rowH), kBody, g_t.text2);
+            Pill(c4, ry + (rowH - 22.f) / 2.f, s.completed ? T(L"Completed ✓") : T(L"Interrupted"), s.completed ? g_t.success : g_t.caution, false);
+        }
+        ry += rowH;
     }
+    EndRegion(kRegHistory, card.bottom + 24.f);
 }
 
-// ---------------- Main Paint & WndProc ----------------
+// ---------------- Main paint & window procedure ----------------
 
 void PaintDashboard(HWND w) {
     PAINTSTRUCT ps{};
-    HDC screen = BeginPaint(w, &ps);
-    RECT bounds{};
-    GetClientRect(w, &bounds);
-    int width = bounds.right, height = bounds.bottom;
-    if (width <= 0 || height <= 0) { EndPaint(w, &ps); return; }
-
-    HDC memDC = CreateCompatibleDC(screen);
-    HBITMAP memBitmap = CreateCompatibleBitmap(screen, width, height);
-    HGDIOBJ oldBmp = SelectObject(memDC, memBitmap);
-
-    // Background fill
-    HBRUSH bgBrush = CreateSolidBrush(P().bg);
-    FillRect(memDC, &bounds, bgBrush);
-    DeleteObject(bgBrush);
-
-    int navH = Ui(w, 60);
-
-    // Top Navigation Bar
-    RECT navRect{ 0, 0, width, navH };
-    RoundedRect(memDC, navRect, P().panel, P().border, 0);
-
-    // App Title on Top-Left
-    SelectObject(memDC, g_fontTitle);
-    Text(memDC, T(L"BatteryHub  •  Dashboard"), RECT{ Ui(w, 20), 0, Ui(w, 300), navH }, P().text);
-
-    // Tab buttons in navigation bar
-    const wchar_t* tabTitles[] = { T(L"Overview"), T(L"Device Details"), T(L"Battery Comparison"), T(L"Charging History") };
-    int tabX = Ui(w, 320);
-    int tabW = Ui(w, 150);
-    int tabH = Ui(w, 36);
-    int tabY = (navH - tabH) / 2;
-
-    for (int i = 0; i < 4; ++i) {
-        RECT tabR{ tabX, tabY, tabX + tabW, tabY + tabH };
-        bool isActive = (i == g_selectedTab);
-        COLORREF tabBg = isActive ? P().activeTab : P().btnBg;
-        COLORREF tabBorder = isActive ? P().blue : P().border;
-        RoundedRect(memDC, tabR, tabBg, tabBorder, 8);
-        SelectObject(memDC, isActive ? g_fontBold : g_fontRegular);
-        Text(memDC, tabTitles[i], tabR, isActive ? P().blue : P().text, DT_CENTER | DT_SINGLELINE | DT_VCENTER);
-        tabX += tabW + Ui(w, 10);
+    BeginPaint(w, &ps);
+    if (g_canvas.Begin(w)) {
+        Rt()->Clear(&g_t.bg);
+        const D2D1_SIZE_F size = Size();
+        g_hits.clear();
+        std::fill(std::begin(g_regionShown), std::end(g_regionShown), false);
+        g_repaint = false;
+        const int64_t now = static_cast<int64_t>(std::time(nullptr));
+        PaintHeader(size.width);
+        switch (g_selectedTab) {
+            case 0: PaintOverview(size.width, size.height, now); break;
+            case 1: PaintDetails(size.width, size.height, now); break;
+            case 2: PaintComparison(size.width, size.height, now); break;
+            case 3: PaintChargingHistory(size.width, size.height); break;
+        }
+        if (!g_canvas.End()) g_repaint = true;
     }
-
-    // View Content Area
-    RECT contentArea{ 0, navH, width, height };
-    int64_t now = static_cast<int64_t>(std::time(nullptr));
-
-    switch (g_selectedTab) {
-        case 0: PaintOverview(w, memDC, contentArea, now); break;
-        case 1: PaintDetails(w, memDC, contentArea, now); break;
-        case 2: PaintComparison(w, memDC, contentArea, now); break;
-        case 3: PaintChargingHistory(w, memDC, contentArea); break;
-    }
-
-    BitBlt(screen, 0, 0, width, height, memDC, 0, 0, SRCCOPY);
-    SelectObject(memDC, oldBmp);
-    DeleteObject(memBitmap);
-    DeleteDC(memDC);
     EndPaint(w, &ps);
+    if (g_repaint) InvalidateRect(w, nullptr, FALSE);
 }
 
-void OnClick(HWND w, int x, int y) {
-    int navH = Ui(w, 60);
-    if (y < navH) {
-        // Tab clicks
-        int tabX = Ui(w, 320);
-        int tabW = Ui(w, 150);
-        int tabH = Ui(w, 36);
-        int tabY = (navH - tabH) / 2;
+float ToDip(int px) { return g_canvas.ToDip(px); }
 
-        for (int i = 0; i < 4; ++i) {
-            RECT tabR{ tabX, tabY, tabX + tabW, tabY + tabH };
-            if (x >= tabR.left && x <= tabR.right && y >= tabR.top && y <= tabR.bottom) {
-                g_selectedTab = i;
-                InvalidateRect(w, nullptr, FALSE);
-                return;
-            }
-            tabX += tabW + Ui(w, 10);
-        }
-    } else if (g_selectedTab == 0) {
-        // Overview card click: select device and open Details tab
-        const int pad = Ui(w, 14);
-        const int cardW = Ui(w, 390);
-        const int cardH = Ui(w, 175);
-        RECT client{};
-        GetClientRect(w, &client);
-        const int cols = std::max<int>(1, static_cast<int>(client.right - 2 * pad) / (cardW + pad));
+void SelectTab(int tab) {
+    g_selectedTab = (tab + 4) % 4;
+    InvalidateRect(g_dashWnd, nullptr, FALSE);
+}
 
-        for (size_t i = 0; i < g_devices.size(); ++i) {
-            int col = static_cast<int>(i % cols);
-            int row = static_cast<int>(i / cols);
-            int left = pad + col * (cardW + pad);
-            int top = navH + pad + row * (cardH + pad);
+void SelectIndex(int index) {
+    if (g_devices.empty()) return;
+    index = std::clamp(index, 0, static_cast<int>(g_devices.size()) - 1);
+    if (index != g_selectedDeviceIndex) g_scroll[kRegDetails] = 0;
+    g_selectedDeviceIndex = index;
+    InvalidateRect(g_dashWnd, nullptr, FALSE);
+}
 
-            if (x >= left && x <= left + cardW && y >= top && y <= top + cardH) {
-                g_selectedDeviceIndex = static_cast<int>(i);
-                g_selectedTab = 1; // Switch to Details
-                InvalidateRect(w, nullptr, FALSE);
-                return;
-            }
-        }
+void UpdateHover(HWND w, float x, float y) {
+    const Hit* h = HitAt(x, y);
+    const HitKind kind = h ? h->kind : HitKind::None;
+    const int index = h ? h->index : -1;
+    if (kind == g_hoverKind && index == g_hoverIndex) return;
+    g_hoverKind = kind;
+    g_hoverIndex = index;
+    InvalidateRect(w, nullptr, FALSE);
+}
+
+void OnClick(HWND w, float x, float y) {
+    const Hit* h = HitAt(x, y);
+    if (!h) return;
+    switch (h->kind) {
+        case HitKind::Tab: SelectTab(h->index); break;
+        case HitKind::Card:
+            SelectIndex(h->index);
+            g_scroll[kRegDetails] = 0;
+            SelectTab(1);
+            break;
+        case HitKind::ListItem: SelectIndex(h->index); break;
+        default: break;
     }
+    UpdateHover(w, x, y);
 }
 
 LRESULT CALLBACK DashboardProc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
         case WM_CREATE: {
-            ApplyTheme(w);
-            g_fontRegular = CreateFontScaled(w, 10, FW_NORMAL);
-            g_fontBold = CreateFontScaled(w, 10, FW_SEMIBOLD);
-            g_fontTitle = CreateFontScaled(w, 14, FW_SEMIBOLD);
-            g_fontValue = CreateFontScaled(w, 16, FW_BOLD);
-            g_fontSmall = CreateFontScaled(w, 9, FW_NORMAL);
+            g_canvas.SetDpi(static_cast<float>(GetDpiForWindow(w)));
+            LoadTheme(AppsUseLightTheme());
+            ApplyTitleBar(w);
             return 0;
         }
-        case WM_SETTINGCHANGE: {
+        case WM_SETTINGCHANGE:
             if (lp && !lstrcmpW(reinterpret_cast<LPCWSTR>(lp), L"ImmersiveColorSet")) {
-                ApplyTheme(w);
-                InvalidateRect(w, nullptr, TRUE);
+                LoadTheme(AppsUseLightTheme());
+                ApplyTitleBar(w);
+                InvalidateRect(w, nullptr, FALSE);
             }
             break;
-        }
-        case WM_LBUTTONDOWN: {
-            int x = LOWORD(lp);
-            int y = HIWORD(lp);
-            OnClick(w, x, y);
-            return 0;
-        }
-        case WM_GETMINMAXINFO: {
-            auto* info = reinterpret_cast<MINMAXINFO*>(lp);
-            if (info) {
-                info->ptMinTrackSize.x = Ui(w, 820);
-                info->ptMinTrackSize.y = Ui(w, 580);
-            }
-            return 0;
-        }
-        case WM_SIZE: {
+        case WM_DWMCOLORIZATIONCOLORCHANGED:
+            LoadTheme(AppsUseLightTheme());
+            ApplyTitleBar(w);
+            InvalidateRect(w, nullptr, FALSE);
+            break;
+        case WM_DPICHANGED: {
+            g_canvas.SetDpi(static_cast<float>(HIWORD(wp)));
+            const RECT* r = reinterpret_cast<const RECT*>(lp);
+            SetWindowPos(w, nullptr, r->left, r->top, r->right - r->left, r->bottom - r->top, SWP_NOZORDER | SWP_NOACTIVATE);
             InvalidateRect(w, nullptr, FALSE);
             return 0;
         }
-        case WM_PAINT: {
+        case WM_MOUSEMOVE: {
+            if (!g_trackingMouse) {
+                TRACKMOUSEEVENT tme{ sizeof(tme), TME_LEAVE, w, 0 };
+                g_trackingMouse = TrackMouseEvent(&tme) != FALSE;
+            }
+            UpdateHover(w, ToDip(GET_X_LPARAM(lp)), ToDip(GET_Y_LPARAM(lp)));
+            return 0;
+        }
+        case WM_MOUSELEAVE:
+            g_trackingMouse = false;
+            g_hoverKind = HitKind::None;
+            g_hoverIndex = -1;
+            InvalidateRect(w, nullptr, FALSE);
+            return 0;
+        case WM_SETCURSOR:
+            if (LOWORD(lp) == HTCLIENT && g_hoverKind != HitKind::None) {
+                SetCursor(LoadCursorW(nullptr, IDC_HAND));
+                return TRUE;
+            }
+            break;
+        case WM_LBUTTONDOWN:
+            OnClick(w, ToDip(GET_X_LPARAM(lp)), ToDip(GET_Y_LPARAM(lp)));
+            return 0;
+        case WM_MOUSEWHEEL: {
+            POINT pt{ GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
+            ScreenToClient(w, &pt);
+            const float x = ToDip(pt.x), y = ToDip(pt.y);
+            UINT lines = 3;
+            SystemParametersInfoW(SPI_GETWHEELSCROLLLINES, 0, &lines, 0);
+            const float step = (lines == WHEEL_PAGESCROLL ? 400.f : 16.f * std::max<UINT>(lines, 1)) * GET_WHEEL_DELTA_WPARAM(wp) / WHEEL_DELTA;
+            for (int r = 0; r < kRegCount; r++) {
+                if (g_regionShown[r] && Inside(g_regionRect[r], x, y)) {
+                    ScrollBy(static_cast<Region>(r), -step);
+                    break;
+                }
+            }
+            UpdateHover(w, x, y);
+            return 0;
+        }
+        case WM_KEYDOWN: {
+            const bool ctrl = GetKeyState(VK_CONTROL) < 0;
+            const Region main = MainRegion();
+            const float page = std::max(80.f, g_regionRect[main].bottom - g_regionRect[main].top - 48.f);
+            switch (wp) {
+                case VK_TAB:
+                    if (ctrl) SelectTab(g_selectedTab + (GetKeyState(VK_SHIFT) < 0 ? -1 : 1));
+                    return 0;
+                case VK_PRIOR: ScrollBy(main, -page); return 0;
+                case VK_NEXT: ScrollBy(main, page); return 0;
+                case VK_HOME: ScrollBy(main, -g_scroll[main]); return 0;
+                case VK_END: ScrollBy(main, g_scrollMax[main]); return 0;
+                case VK_UP:
+                    if (g_selectedTab == 1) SelectIndex(g_selectedDeviceIndex - 1);
+                    else ScrollBy(main, -48.f);
+                    return 0;
+                case VK_DOWN:
+                    if (g_selectedTab == 1) SelectIndex(g_selectedDeviceIndex + 1);
+                    else ScrollBy(main, 48.f);
+                    return 0;
+            }
+            break;
+        }
+        case WM_GETMINMAXINFO: {
+            auto* info = reinterpret_cast<MINMAXINFO*>(lp);
+            const UINT dpi = GetDpiForWindow(w);
+            info->ptMinTrackSize.x = MulDiv(720, dpi ? dpi : 96, 96);
+            info->ptMinTrackSize.y = MulDiv(520, dpi ? dpi : 96, 96);
+            return 0;
+        }
+        case WM_SIZE:
+            g_canvas.Resize(LOWORD(lp), HIWORD(lp));
+            InvalidateRect(w, nullptr, FALSE);
+            return 0;
+        case WM_PAINT:
             PaintDashboard(w);
             return 0;
-        }
-        case WM_ERASEBKGND: return 1;
-        case WM_CLOSE: {
+        case WM_ERASEBKGND:
+            return 1;
+        case WM_CLOSE:
             DestroyWindow(w);
             return 0;
-        }
-        case WM_DESTROY: {
+        case WM_DESTROY:
             g_dashWnd = nullptr;
-            if (g_fontRegular) DeleteObject(g_fontRegular);
-            if (g_fontBold) DeleteObject(g_fontBold);
-            if (g_fontTitle) DeleteObject(g_fontTitle);
-            if (g_fontValue) DeleteObject(g_fontValue);
-            if (g_fontSmall) DeleteObject(g_fontSmall);
-            g_fontRegular = g_fontBold = g_fontTitle = g_fontValue = g_fontSmall = nullptr;
+            g_canvas.Discard();
+            g_hits.clear();
+            g_hoverKind = HitKind::None;
+            g_hoverIndex = -1;
+            g_trackingMouse = false;
             return 0;
-        }
     }
     return DefWindowProcW(w, msg, wp, lp);
 }
 
-} // namespace
+}  // namespace
 
 void Show(HWND owner) {
     if (g_dashWnd && IsWindow(g_dashWnd)) {
         ShowWindow(g_dashWnd, SW_RESTORE);
         SetForegroundWindow(g_dashWnd);
-        InvalidateRect(g_dashWnd, nullptr, TRUE);
+        InvalidateRect(g_dashWnd, nullptr, FALSE);
         return;
     }
 
@@ -772,54 +932,57 @@ void Show(HWND owner) {
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
     wc.hbrBackground = nullptr;
     wc.lpszClassName = kDashboardClass;
+    wc.hIcon = LoadIconW(inst, MAKEINTRESOURCEW(1));
     RegisterClassExW(&wc);
 
-    RECT bounds{ 0, 0, 960, 680 };
-    AdjustWindowRectEx(&bounds, WS_OVERLAPPEDWINDOW, FALSE, WS_EX_APPWINDOW);
-
-    g_dashWnd = CreateWindowExW(WS_EX_APPWINDOW, kDashboardClass, T(L"BatteryHub Dashboard"),
-                                WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT,
-                                bounds.right - bounds.left, bounds.bottom - bounds.top,
-                                owner, nullptr, inst, nullptr);
-
+    // Open on the monitor under the mouse: created there first, so the window gets that monitor's DPI.
+    POINT cursor{};
+    GetCursorPos(&cursor);
+    MONITORINFO mi{ sizeof(mi) };
+    GetMonitorInfoW(MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST), &mi);
+    const RECT work = mi.rcWork;
+    g_dashWnd = CreateWindowExW(WS_EX_APPWINDOW, kDashboardClass, T(L"BatteryHub Dashboard"), WS_OVERLAPPEDWINDOW,
+                                work.left + 40, work.top + 40, 400, 300, owner, nullptr, inst, nullptr);
     if (!g_dashWnd) return;
+
+    // 1120 x 760 DIPs of client area, at most 92% of the work area, centred.
+    const UINT dpi = GetDpiForWindow(g_dashWnd);
+    RECT bounds{ 0, 0, MulDiv(1120, dpi, 96), MulDiv(760, dpi, 96) };
+    AdjustWindowRectExForDpi(&bounds, WS_OVERLAPPEDWINDOW, FALSE, WS_EX_APPWINDOW, dpi);
+    const int workW = work.right - work.left, workH = work.bottom - work.top;
+    const int winW = std::min<int>(bounds.right - bounds.left, workW * 92 / 100);
+    const int winH = std::min<int>(bounds.bottom - bounds.top, workH * 92 / 100);
+    SetWindowPos(g_dashWnd, nullptr, work.left + (workW - winW) / 2, work.top + (workH - winH) / 2, winW, winH,
+                 SWP_NOZORDER | SWP_NOACTIVATE);
+
     ShowWindow(g_dashWnd, SW_SHOWNORMAL);
     UpdateWindow(g_dashWnd);
     SetForegroundWindow(g_dashWnd);
 }
 
 void Close() {
-    if (g_dashWnd && IsWindow(g_dashWnd)) {
-        DestroyWindow(g_dashWnd);
-    }
+    if (g_dashWnd && IsWindow(g_dashWnd)) DestroyWindow(g_dashWnd);
 }
 
-bool IsOpen() {
-    return g_dashWnd && IsWindow(g_dashWnd);
-}
+bool IsOpen() { return g_dashWnd && IsWindow(g_dashWnd); }
 
 void UpdateDevices(const std::vector<DeviceStatus>& devices, const battery_history::Store& store) {
     g_devices = devices;
     g_store = store;
-    if (g_selectedDeviceIndex >= static_cast<int>(g_devices.size())) {
-        g_selectedDeviceIndex = 0;
-    }
-    if (g_dashWnd && IsWindow(g_dashWnd)) {
-        InvalidateRect(g_dashWnd, nullptr, FALSE);
-    }
+    if (g_selectedDeviceIndex >= static_cast<int>(g_devices.size())) g_selectedDeviceIndex = 0;
+    if (g_dashWnd && IsWindow(g_dashWnd)) InvalidateRect(g_dashWnd, nullptr, FALSE);
 }
 
 void SelectDevice(const std::wstring& key) {
     for (size_t i = 0; i < g_devices.size(); ++i) {
         if (g_devices[i].key == key) {
+            if (static_cast<int>(i) != g_selectedDeviceIndex) g_scroll[kRegDetails] = 0;
             g_selectedDeviceIndex = static_cast<int>(i);
-            g_selectedTab = 1; // Details tab
-            if (g_dashWnd && IsWindow(g_dashWnd)) {
-                InvalidateRect(g_dashWnd, nullptr, FALSE);
-            }
+            g_selectedTab = 1;  // Details tab
+            if (g_dashWnd && IsWindow(g_dashWnd)) InvalidateRect(g_dashWnd, nullptr, FALSE);
             break;
         }
     }
 }
 
-} // namespace dashboard
+}  // namespace dashboard

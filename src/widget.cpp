@@ -61,6 +61,7 @@ bool g_dragVertical;     // ... and whether that bar is vertical
 int g_dragLen;           // the strip's size along that bar
 double g_grabFrac;       // where along the strip it was grabbed (0..1)
 int g_along = -2;        // WidgetAlong: 0..10000, -1 = none (the menu's placement), -2 = not read yet
+int g_alongAnchor = 0;   // WidgetAlongAnchor: which point of the strip WidgetAlong marks (strip_place::Anchor)
 const wchar_t* kSettingsKey = L"Software\\WirelessBattery";
 
 int LoadAlong() {
@@ -68,14 +69,25 @@ int LoadAlong() {
         DWORD v = 0, sz = sizeof(v);
         g_along = RegGetValueW(HKEY_CURRENT_USER, kSettingsKey, L"WidgetAlong", RRF_RT_REG_DWORD, nullptr, &v, &sz) == ERROR_SUCCESS
                       ? (int)std::min<DWORD>(v, 10000) : -1;
+        v = 0, sz = sizeof(v);
+        g_alongAnchor = RegGetValueW(HKEY_CURRENT_USER, kSettingsKey, L"WidgetAlongAnchor", RRF_RT_REG_DWORD, nullptr, &v, &sz) ==
+                                    ERROR_SUCCESS && v <= strip_place::kAnchorEnd
+                            ? (int)v : strip_place::kAnchorCentre;
     }
     return g_along;
 }
-void SaveAlong(int v) {
+// `anchor`: what `v` marks; a drop saves the centre, and the next placement turns it into an edge (DraggedRect).
+void SaveAlong(int v, int anchor = strip_place::kAnchorCentre) {
     g_along = v;
-    DWORD d = (DWORD)v;
-    if (v >= 0) RegSetKeyValueW(HKEY_CURRENT_USER, kSettingsKey, L"WidgetAlong", REG_DWORD, &d, sizeof(d));
-    else RegDeleteKeyValueW(HKEY_CURRENT_USER, kSettingsKey, L"WidgetAlong");
+    g_alongAnchor = anchor;
+    DWORD d = (DWORD)v, a = (DWORD)anchor;
+    if (v >= 0) {
+        RegSetKeyValueW(HKEY_CURRENT_USER, kSettingsKey, L"WidgetAlong", REG_DWORD, &d, sizeof(d));
+        RegSetKeyValueW(HKEY_CURRENT_USER, kSettingsKey, L"WidgetAlongAnchor", REG_DWORD, &a, sizeof(a));
+    } else {
+        RegDeleteKeyValueW(HKEY_CURRENT_USER, kSettingsKey, L"WidgetAlong");
+        RegDeleteKeyValueW(HKEY_CURRENT_USER, kSettingsKey, L"WidgetAlongAnchor");
+    }
 }
 SIZE g_size{};
 SIZE g_paintedBarClient{};
@@ -1494,7 +1506,9 @@ bool IsDisplayFusionTaskbar(HWND w);
 
 // Where a strip `size` big goes on `bar` while it has a dragged spot (WidgetAlong), in screen coordinates: as near
 // to that spot as it fits without covering the tray, the taskbar apps or another widget. False with no dragged spot,
-// or when nothing fits (the strip then goes where the menu's placement puts it).
+// or when nothing fits (the strip then goes where the menu's placement puts it). The saved spot is the strip's edge
+// towards the nearer end of the bar, so it stays put when devices come and go and the strip changes length; a
+// centre (just dropped, or saved by an older version) is turned into that edge here, where the strip's size is known.
 bool DraggedRect(HWND bar, SIZE size, RECT& out) {
     if (LoadAlong() < 0 || size.cx <= 0 || size.cy <= 0) return false;
     strip_place::Taskbar t;
@@ -1504,8 +1518,14 @@ bool DraggedRect(HWND bar, SIZE size, RECT& out) {
     const int length = t.vertical ? size.cy : size.cx, thick = std::min<int>(barThick, t.vertical ? size.cx : size.cy);
     const UINT dpi = GetDpiForWindow(bar);
     strip_place::Rect r;
-    if (!strip_place::PlaceNear(t, strip_place::AlongCentre(t, g_along), length, thick, MulDiv(2, dpi ? (int)dpi : 96, 96), r))
+    if (!strip_place::PlaceNear(t, strip_place::AnchoredCentre(t, g_alongAnchor, g_along, length), length, thick,
+                                MulDiv(2, dpi ? (int)dpi : 96, 96), r))
         return false;
+    if (g_alongAnchor == strip_place::kAnchorCentre) {
+        int anchor = 0, fraction = 0;
+        strip_place::AnchorFor(t, r, anchor, fraction);
+        SaveAlong(fraction, anchor);
+    }
     out = RECT{ r.left, r.top, r.right, r.bottom };
     return true;
 }

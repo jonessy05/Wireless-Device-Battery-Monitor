@@ -23,6 +23,7 @@
 
 #include "app_version.h"
 #include "devices.h"
+#include "fluent.h"
 #include "hid.h"
 #include "i18n.h"
 #include "memory_trim.h"
@@ -608,9 +609,7 @@ HWND Add(const wchar_t* cls, const wchar_t* text, DWORD style, int id, int x, in
 
 void MakeFont() {
     if (g_font) DeleteObject(g_font);
-    NONCLIENTMETRICSW ncm{ sizeof(ncm) };
-    SystemParametersInfoForDpi(SPI_GETNONCLIENTMETRICS, sizeof(ncm), &ncm, 0, GetDpiForWindow(g_wnd));
-    g_font = CreateFontIndirectW(&ncm.lfMessageFont);
+    g_font = fluent::controls::MessageFont(g_wnd);  // Segoe UI Variable at the message font's size
 }
 
 constexpr int kBugHeight = 548, kRequestHeight = 576;  // client heights at 96 DPI
@@ -753,17 +752,13 @@ bool LightTheme(const wchar_t* value) {
     return v != 0;
 }
 
-// Title bar follows the Windows app theme, with the matching icon: white (icon 1) on dark, black (icon 2) on
-// light. The taskbar button's icon follows the taskbar's own theme.
+// The window and its controls follow the Windows app theme (fluent.h: the same colours as the dashboard),
+// with the matching title bar icon: white (icon 1) on dark, black (icon 2) on light. The taskbar button's
+// icon follows the taskbar's own theme.
 void ApplyTheme(HWND h) {
     bool lightApps = LightTheme(L"AppsUseLightTheme"), lightTaskbar = LightTheme(L"SystemUsesLightTheme");
-    using SetAttrFn = HRESULT(WINAPI*)(HWND, DWORD, LPCVOID, DWORD);
-    if (HMODULE dwm = LoadLibraryExW(L"dwmapi.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32)) {
-        if (auto fn = (SetAttrFn)GetProcAddress(dwm, "DwmSetWindowAttribute")) {
-            BOOL dark = !lightApps;
-            fn(h, 20 /* DWMWA_USE_IMMERSIVE_DARK_MODE */, &dark, sizeof(dark));
-        }
-    }
+    fluent::LoadTheme(lightApps);
+    fluent::controls::ThemeControls(h);
     HINSTANCE inst = GetModuleHandleW(nullptr);
     auto icon = [&](bool light, int cx, int cy) {
         return (LPARAM)LoadImageW(inst, MAKEINTRESOURCEW(light ? 2 : 1), IMAGE_ICON, GetSystemMetrics(cx),
@@ -780,8 +775,8 @@ LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             break;
         case WM_CREATE:
             g_wnd = h;
-            ApplyTheme(h);
             CreateControls();
+            ApplyTheme(h);
             if (!g_bug) StartThread(ScanThread, h);
             return 0;
         case WM_CANDIDATES: {
@@ -848,8 +843,19 @@ LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             break;
         }
         case WM_CTLCOLORSTATIC:
-            SetBkMode((HDC)wp, TRANSPARENT);
-            return (LRESULT)GetSysColorBrush(COLOR_WINDOW);
+        case WM_CTLCOLOREDIT:
+        case WM_CTLCOLORLISTBOX:
+        case WM_CTLCOLORBTN: {
+            LRESULT brush = 0;
+            if (fluent::controls::CtlColor(msg, wp, lp, brush)) return brush;
+            break;
+        }
+        case WM_ERASEBKGND: {
+            RECT rc;
+            GetClientRect(h, &rc);
+            FillRect((HDC)wp, &rc, fluent::controls::Background());
+            return 1;
+        }
         case WM_DESTROY:
             g_wnd = nullptr;
             g_cands.clear();

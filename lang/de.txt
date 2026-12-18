@@ -325,3 +325,55 @@ Historical average: {runtime} = Durchschnitt: {runtime}
 Battery health unavailable = Batteriezustand nicht verfügbar.
 ~{days} days = ~{days} Tg.
 
+
+# Dashboard tabs, categories, table headers and drain rate
+BatteryHub Dashboard = BatteryHub-Dashboard
+Overview = Übersicht
+Device Details = Gerätedetails
+Battery Comparison = Batterievergleich
+Charging History = Ladeverlauf
+Mouse = Maus
+Headset = Headset
+Keyboard = Tastatur
+Gamepad = Controller
+Phone = Smartphone
+Microphone = Mikrofon
+Date = Datum
+Start → End = Start → Ende
+Duration = Dauer
+Status = Status
+Completed ✓ = Abgeschlossen ✓
+Interrupted = Unterbrochen
+Category = Kategorie
+Drain Rate = Entladerate
+Est. Full Runtime = Geschätzte Laufzeit
+Date & Time = Datum & Uhrzeit
+Start → End Level = Start → Ende
+Outcome = Ergebnis
+{hr}%/hr (~{day}%/day) = {hr} %/Std. (~{day} %/Tag)
+~{day}%/day = ~{day} %/Tag
+
+# Dashboard redesign: status, key figures, earbud parts
+Charging = Lädt
+Remaining = Verbleibend
+Full charge = Volle Ladung
+Battery health = Batteriezustand
+Speaker = Lautsprecher
+Left = Links
+Right = Rechts
+Case = Ladecase
+{connected} of {total} connected = {connected} von {total} verbunden
+
+# Battery history window (chart legend) and the keyboard shortcuts key box
+Battery level = Ladestand
+Rising (charging) = Anstieg (lädt)
+None = Keine
+
+# Time to empty at the usual daily use (nights and breaks included) and at the current use
+At your usual use: {rate} pp a day, measured over {days} days since the last charge. = Bei deiner üblichen Nutzung: {rate} % pro Tag, gemessen über {days} Tage seit dem letzten Laden.
+While in use: {rate} pp an hour. = Während der Nutzung: {rate} % pro Stunde.
+At the current use: {rate} pp an hour, from {count} readings. After a whole day of readings, nights and breaks count too. = Bei der aktuellen Nutzung: {rate} % pro Stunde, aus {count} Messwerten. Nach einem ganzen Tag mit Messwerten zählen auch Nächte und Pausen mit.
+At your usual daily use = Bei deiner üblichen Nutzung
+While in use = Während der Nutzung
+~{hr}%/hr = ~{hr} %/Std.
+{name} uses about {rate}% a day at your usual use, nights and breaks included. Time left at that rate: {time} = {name} verbraucht bei deiner üblichen Nutzung etwa {rate} % pro Tag, Nächte und Pausen eingerechnet. Restzeit bei diesem Verbrauch: {time}

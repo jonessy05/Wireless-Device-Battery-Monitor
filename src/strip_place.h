@@ -136,6 +136,28 @@ inline int AlongCentre(const Taskbar& t, int fraction) {
     return lo + (int)((long long)(hi - lo) * std::clamp(fraction, 0, 10000) / 10000);
 }
 
+// What a saved fraction marks. A dragged strip keeps the edge towards the nearer end of the bar still while its
+// length changes (devices coming and going): in the start half (left, or top) its start edge, in the end half its
+// end edge, the way the strip next to the clock grows away from the clock. Centre: older settings, until the strip
+// is next placed (AnchorFor() then turns it into an edge).
+enum Anchor { kAnchorCentre = 0, kAnchorStart = 1, kAnchorEnd = 2 };
+
+// The anchor and fraction to save for a strip placed at `r` on `t`.
+inline void AnchorFor(const Taskbar& t, const Rect& r, int& anchor, int& fraction) {
+    const int lo = t.vertical ? r.top : r.left, hi = t.vertical ? r.bottom : r.right;
+    const bool startHalf = AlongFraction(t, lo + (hi - lo) / 2) < 5000;
+    anchor = startHalf ? kAnchorStart : kAnchorEnd;
+    fraction = AlongFraction(t, startHalf ? lo : hi);
+}
+
+// The centre to give PlaceNear() for a strip `length` long with a saved anchor and fraction.
+inline int AnchoredCentre(const Taskbar& t, int anchor, int fraction, int length) {
+    const int at = AlongCentre(t, fraction);
+    if (anchor == kAnchorStart) return at + length / 2;
+    if (anchor == kAnchorEnd) return at - (length - length / 2);
+    return at;
+}
+
 // Places a strip as close as it fits to `centre` (screen x on a horizontal bar, y on a vertical one): in the free
 // gap nearest to that point, never over the notification area, the taskbar apps or another widget. False when no
 // gap anywhere on the bar has room.

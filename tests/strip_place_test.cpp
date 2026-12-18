@@ -158,6 +158,28 @@ int main() {
         CHECK(PlaceNear(v, 950, 120, 64, 4, r) && Same(r, { 0, 776, 64, 896 }));
         CHECK(AlongFraction(t, 960) == 5000 && AlongCentre(t, 5000) == 960 && AlongFraction(t, -50) == 0 && AlongCentre(v, 10000) == 1080);
     }
+    // A dragged strip keeps the edge towards the nearer end of the bar when its length changes (devices come and go).
+    {
+        Taskbar t;
+        t.bar = { 0, 1040, 2000, 1088 };
+        int anchor = -1, fraction = -1;
+        AnchorFor(t, { 1500, 1040, 1700, 1088 }, anchor, fraction);  // right half: the right edge stays
+        CHECK(anchor == kAnchorEnd && fraction == 8500);
+        Rect r;
+        for (int len : { 200, 120, 333, 51 })
+            CHECK(PlaceNear(t, AnchoredCentre(t, anchor, fraction, len), len, 48, 2, r) && r.right == 1700 && r.right - r.left == len);
+        AnchorFor(t, { 300, 1040, 500, 1088 }, anchor, fraction);  // left half: the left edge stays
+        CHECK(anchor == kAnchorStart && fraction == 1500);
+        for (int len : { 200, 120, 333, 51 })
+            CHECK(PlaceNear(t, AnchoredCentre(t, anchor, fraction, len), len, 48, 2, r) && r.left == 300 && r.right - r.left == len);
+        CHECK(AnchoredCentre(t, kAnchorCentre, 5000, 200) == 1000);  // older settings: the centre
+        Taskbar v;
+        v.bar = { 0, 0, 64, 1000 };
+        v.vertical = true;
+        AnchorFor(v, { 0, 700, 64, 820 }, anchor, fraction);  // lower half of a vertical bar: the bottom edge stays
+        CHECK(anchor == kAnchorEnd && fraction == 8200);
+        CHECK(PlaceNear(v, AnchoredCentre(v, anchor, fraction, 61), 61, 64, 2, r) && r.bottom == 820 && r.top == 759);
+    }
     // A strip dropped on the other one (battery strip on Now Playing): it snaps beside it, and placed again later
     // without it (the battery strip ignores Now Playing) from the saved fraction, it still leaves Now Playing its gap.
     {

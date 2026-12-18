@@ -2973,12 +2973,7 @@ HMENU BuildMenu(MenuIcons& icons, MenuContext& ctx) {
                 CheckMenuRadioItem(height, ID_HEIGHT_FIRST, ID_HEIGHT_FIRST + ARRAYSIZE(HEIGHT_OFFSETS) - 1, heightChecked, MF_BYCOMMAND);
             AppendMenuW(sub, MF_POPUP | (g_wantWidget ? 0 : MF_GRAYED), (UINT_PTR)height, T(L"Height on the taskbar"));
         }
-        auto& monitors = ctx.monitors;
-        monitors = widget::OtherMonitors();
-        if (monitors.size() > 31) monitors.resize(31);
-        g_widgetMonitor = widget::MonitorChoice();  // dragging the widget to another monitor's taskbar changes it
-        const bool displayFusion = g_displayFusionBars || widget::DisplayFusionRunning();
-        if (vertical || !monitors.empty() || displayFusion) AppendMenuW(sub, MF_SEPARATOR, 0, nullptr);
+        if (vertical) AppendMenuW(sub, MF_SEPARATOR, 0, nullptr);
         if (vertical) {
             HMENU place = CreatePopupMenu();
             AppendMenuW(place, MF_STRING, ID_PLACE_AUTO, T(L"Automatic (keeps clear of app icons)"));
@@ -2993,7 +2988,17 @@ HMENU BuildMenu(MenuIcons& icons, MenuContext& ctx) {
                                MF_BYCOMMAND);
             AppendMenuW(sub, MF_POPUP, (UINT_PTR)place, T(L"Position on a vertical taskbar"));
         }
-        // With more than one monitor: choose which taskbars show the widget (all, main only, or one monitor).
+        AppendMenuW(display, MF_POPUP | (g_wantWidget ? 0 : MF_GRAYED), (UINT_PTR)sub, T(L"Position on the taskbar"));
+    }
+    // With more than one monitor: which taskbars show the widget (all, main only, or one monitor). Directly in
+    // Display settings, next to the position, so it is easy to find.
+    {
+        auto& monitors = ctx.monitors;
+        monitors = widget::OtherMonitors();
+        if (monitors.size() > 31) monitors.resize(31);
+        g_widgetMonitor = widget::MonitorChoice();  // dragging the widget to another monitor's taskbar changes it
+        const bool displayFusion = g_displayFusionBars || widget::DisplayFusionRunning();
+        const UINT f = MF_STRING | (g_wantWidget ? 0 : MF_GRAYED);
         if (!monitors.empty() || displayFusion) {
             HMENU on = CreatePopupMenu();
             AppendMenuW(on, f, ID_MONITOR_ALL, T(L"All monitors"));
@@ -3016,10 +3021,9 @@ HMENU BuildMenu(MenuIcons& icons, MenuContext& ctx) {
                 AppendMenuW(on, MF_SEPARATOR, 0, nullptr);
                 AppendMenuW(on, f | (g_displayFusionBars ? MF_CHECKED : 0), ID_DISPLAYFUSION, T(L"Also on DisplayFusion taskbars"));
             }
-            AppendMenuW(sub, MF_POPUP | (g_wantWidget ? 0 : MF_GRAYED), (UINT_PTR)on, T(L"Show the widget on"));
-            icons.SetLast(sub, 0xE7F4);  // TVMonitor
+            AppendMenuW(display, MF_POPUP | (g_wantWidget ? 0 : MF_GRAYED), (UINT_PTR)on, T(L"Show the widget on"));
+            icons.SetLast(display, 0xE7F4);  // TVMonitor
         }
-        AppendMenuW(display, MF_POPUP | (g_wantWidget ? 0 : MF_GRAYED), (UINT_PTR)sub, T(L"Position on the taskbar"));
     }
     AppendMenuW(display, MF_STRING | (g_ringWhenCrowded ? MF_CHECKED : 0) | (g_wantWidget && g_widgetStyle != widget::Style::Ring ? 0 : MF_GRAYED), ID_RING_CROWDED,
                 T(L"Switch to the ring style when there is no room"));

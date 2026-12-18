@@ -558,3 +558,28 @@ Start → End Level =
 Outcome = 
 {hr}%/hr (~{day}%/day) = 
 ~{day}%/day = 
+
+# Dashboard redesign: status, key figures, earbud parts
+Charging = 
+Remaining = 
+Full charge = 
+Battery health = 
+Speaker = 
+Left = 
+Right = 
+Case = 
+{connected} of {total} connected = 
+
+# Battery history window (chart legend) and the keyboard shortcuts key box
+Battery level = 
+Rising (charging) = 
+None = 
+
+# Time to empty at the usual daily use (nights and breaks included) and at the current use
+At your usual use: {rate} pp a day, measured over {days} days since the last charge. = 
+While in use: {rate} pp an hour. = 
+At the current use: {rate} pp an hour, from {count} readings. After a whole day of readings, nights and breaks count too. = 
+At your usual daily use = 
+While in use = 
+~{hr}%/hr = 
+{name} uses about {rate}% a day at your usual use, nights and breaks included. Time left at that rate: {time} = 
